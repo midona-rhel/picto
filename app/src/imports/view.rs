@@ -491,11 +491,15 @@ impl Imports {
 
     // The functions below draw the task bar.
 
-    /// Builds the task bar. It has one row for each minimized task and is
-    /// 12px above the bottom edge of the window, between the rails.
+    /// Builds the task bar. It has one row for each minimized task, and a
+    /// row for the downloads of originals while originals are left to
+    /// download (`downloads`). It is 12px above the bottom edge of the
+    /// window, between the rails.
     fn bar(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         let shown: Vec<Task> = self.presentation.in_bar(&self.tasks).cloned().collect();
-        if shown.is_empty() {
+        let originals = self.session.read(cx).originals.clone();
+        let downloads = downloads(&originals, cx);
+        if shown.is_empty() && downloads.is_none() {
             return None;
         }
         let theme = theme::theme(cx);
@@ -579,7 +583,8 @@ impl Imports {
                                 .on_click(on_click(&this, move |imports, cx| imports.show(id, cx))),
                         );
                     panel
-                })),
+                }))
+                .children(downloads),
         )
     }
 
@@ -816,6 +821,76 @@ const TASK_SWEEP: ui::progress_bar::Sweep = ui::progress_bar::Sweep {
     period: motion::TASK_PROGRESS_SWEEP,
     travel: 4.5,
 };
+
+/// Builds the row of the task bar for the downloads of originals: the
+/// originals of items that other computers added through cloud sync, which
+/// the application downloads in the background. The row looks like the row
+/// of a working task, with a download arrow in its tile, a moving segment
+/// in its bar because the total is not known, and the number of originals
+/// and bytes left. It has no controls. Returns `None` when no original is
+/// left to download.
+fn downloads(originals: &crate::application::Originals, cx: &App) -> Option<ui::GlassPanel> {
+    if originals.left == 0 {
+        return None;
+    }
+    let theme = theme::theme(cx);
+    let title = crate::i18n::en("Downloading originals");
+    let detail = format!(
+        "{} left · {}",
+        crate::i18n::format::grouped(originals.left),
+        crate::text::size_to_terabytes(originals.bytes)
+    );
+    let bar = ui::progress_bar()
+        .height(4.)
+        .radius(6.)
+        .track(theme.contrast(10.))
+        .fill_color(theme.primary())
+        .sweep(TASK_SWEEP);
+    Some(
+        ui::glass_panel("task-bar-originals", BAR_RADIUS, cx)
+            .role(Role::Status)
+            .aria_live(gpui::accesskit::Live::Polite)
+            .aria_label(format!("{title}, {detail}"))
+            .relative()
+            .h(px(40.))
+            .pl(px(9.))
+            .pr(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .text_color(theme.text())
+            .font_family(theme::FONT_UI)
+            .text_size(px(theme::TEXT_SM))
+            .line_height(line(theme::TEXT_SM))
+            .occlude()
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(24.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.primary_at(20.))
+                    .child(ui::icon("download", 15., rgb(theme::TASK_WORKING_GLYPH))),
+            )
+            .child(div().max_w(relative(0.4)).min_w_0().truncate().child(title))
+            .child(
+                div()
+                    .id("task-progress-originals")
+                    .flex_1()
+                    .child(bar),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(theme.text_secondary())
+                    .font_features(theme::tabular_figures())
+                    .child(detail),
+            ),
+    )
+}
 
 /// Builds the task's progress bar, `height` pixels high with `top` pixels
 /// of space above it. The filled share changes over 250 ms. While the

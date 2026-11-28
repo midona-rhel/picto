@@ -84,6 +84,31 @@ pub struct SyncReport {
     pub new_device: bool,
 }
 
+/// The original of a file that this computer does not have and that the
+/// cloud folder has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudOriginal {
+    pub content_hash: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    /// The original in the cloud folder.
+    pub path: PathBuf,
+}
+
+/// Whether this computer has the original of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalState {
+    /// The original is on this computer.
+    Here,
+    /// The original is in the cloud folder and is downloaded in the
+    /// background, or the library has not looked in the cloud folder yet.
+    Downloading,
+    /// The original is neither on this computer nor in the cloud folder: no
+    /// computer has uploaded it.
+    Missing,
+}
+
 /// A point at which a test stops a sync, as a crash of the app there would
 /// stop it.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -112,6 +137,7 @@ struct DeviceFile<'a> {
 }
 
 /// The folder `picto/<library id>/` of one cloud library.
+#[derive(Clone)]
 pub(crate) struct CloudFolder {
     path: PathBuf,
 }
@@ -155,6 +181,12 @@ impl CloudFolder {
             )));
         }
         Ok(Self { path })
+    }
+
+    /// Whether the folder is still there with its `library.json`. It is not
+    /// while the cloud app is not running or the drive is not connected.
+    pub(crate) fn is_available(&self) -> bool {
+        self.path.join("library.json").is_file()
     }
 
     fn device(&self, device: &str) -> PathBuf {
@@ -319,6 +351,105 @@ impl CloudFolder {
             _ => Ok(()),
         }
     }
+
+    /// The folder `originals/<ab>/<cd>/` that holds the original with the
+    /// content hash `hash`, named as in the library's `blobs/f/`.
+    fn original_folder(&self, hash: &str) -> Option<PathBuf> {
+        let valid = hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
+        valid.then(|| self.path.join("originals").join(&hash[..2]).join(&hash[2..4]))
+    }
+
+    /// The original with the content hash `hash` in the cloud folder, with
+    /// whatever extension it has, when it is there.
+    pub(crate) fn find_original(&self, hash: &str) -> Option<PathBuf> {
+        self.originals_of(hash).into_iter().next()
+    }
+
+    /// Every file in the cloud folder that is the original with the content
+    /// hash `hash`, under any extension. Files that are still being written
+    /// are left out.
+    fn originals_of(&self, hash: &str) -> Vec<PathBuf> {
+        let Some(folder) = self.original_folder(hash) else { return Vec::new() };
+        let Ok(listing) = std::fs::read_dir(folder) else { return Vec::new() };
+        listing
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                    original_hash(name) == Some(hash)
+                })
+            })
+            .collect()
+    }
+
+    /// Copies the original `source`, whose content hash is `hash`, into the
+    /// cloud folder under the extension of `source`, unless an original with
+    /// that hash is there already. A file whose hash is not 64 hexadecimal
+    /// digits has no place in the folder and is not copied. Returns whether
+    /// it copied the file.
+    pub(crate) fn upload_original(&self, hash: &str, source: &Path) -> Result<bool> {
+        let Some(folder) = self.original_folder(hash) else { return Ok(false) };
+        if self.find_original(hash).is_some() {
+            return Ok(false);
+        }
+        let name = match source.extension().and_then(|extension| extension.to_str()) {
+            Some(extension) => format!("{hash}.{extension}"),
+            None => hash.to_owned(),
+        };
+        std::fs::create_dir_all(&folder)?;
+        let temporary = folder.join(format!("{name}.picto-writing-{}", uuid::Uuid::new_v4()));
+        let copied = (|| {
+            std::fs::copy(source, &temporary)?;
+            std::fs::File::open(&temporary)?.sync_all()?;
+            rename(&temporary, &folder.join(&name))
+        })();
+        if copied.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        copied.map(|()| true)
+    }
+
+    /// The content hashes of the originals in the cloud folder.
+    pub(crate) fn originals(&self) -> Result<std::collections::HashSet<String>> {
+        let mut hashes = std::collections::HashSet::new();
+        let folders = |path: &Path| -> Result<Vec<PathBuf>> {
+            match std::fs::read_dir(path) {
+                Ok(listing) => Ok(listing.flatten().map(|entry| entry.path()).collect()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(error) => Err(error.into()),
+            }
+        };
+        for first in folders(&self.path.join("originals"))? {
+            for second in folders(&first)? {
+                for file in folders(&second)? {
+                    let Some(name) = file.file_name().and_then(|name| name.to_str()) else { continue };
+                    if let Some(hash) = original_hash(name).filter(|hash| self.original_folder(hash).is_some()) {
+                        hashes.insert(hash.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(hashes)
+    }
+
+    /// Deletes the original with the content hash `hash` from the cloud
+    /// folder, under every extension it has there.
+    pub(crate) fn delete_original(&self, hash: &str) -> Result<()> {
+        for path in self.originals_of(hash) {
+            remove_file(&path)?;
+        }
+        Ok(())
+    }
+}
+
+/// The content hash of the original whose file in `originals/` is named
+/// `name`: the part of the name before the first dot. `None` for a file that
+/// is still being written.
+fn original_hash(name: &str) -> Option<&str> {
+    if name.contains(".picto-writing-") {
+        return None;
+    }
+    name.split('.').next().filter(|hash| !hash.is_empty())
 }
 
 /// The manifest of a snapshot, `snapshots/<snapshot id>/manifest.json`. It is
@@ -335,6 +466,12 @@ pub(crate) struct Manifest {
     /// snapshot holds.
     pub covers: BTreeMap<String, i64>,
     pub shards: Vec<Shard>,
+    /// The number of shards the records were divided into
+    /// (`snapshot::shard_of`), counting those that held no record and are
+    /// therefore not in `shards`. It is 0 in a manifest that does not give
+    /// it.
+    #[serde(default)]
+    pub shard_count: usize,
     /// The content hashes of the items whose fields this snapshot is the
     /// first to leave out, because they were deleted more than 30 days
     /// before it was written. Their originals can be deleted later.
@@ -414,6 +551,7 @@ impl SnapshotWriter {
         use sha2::Digest;
         manifest.snapshot_id = self.snapshot_id;
         manifest.shards.clear();
+        manifest.shard_count = self.files.len();
         for file in self.files {
             let writer = file.encoder.finish()?;
             let file_handle = writer.into_inner().map_err(|error| LibraryError::Io(error.into_error()))?;

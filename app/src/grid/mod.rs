@@ -314,15 +314,25 @@ impl GridView {
             }
         });
         // When the application reports that a thumbnail file was written
-        // again (`Event::Thumbnail`), remove that thumbnail from the cache
-        // and draw the grid again, so that the new file is read.
+        // again (`Event::Thumbnail`), or that the originals of files were
+        // downloaded (`Event::Originals`), remove those thumbnails from the
+        // cache and draw the grid again, so that the new files are read. A
+        // downloaded file whose thumbnail is not made yet gets it made while
+        // its tile shows.
         let changed = cx.subscribe(
             &session,
             |this, session, event: &crate::application::Event, cx| {
-                if let crate::application::Event::Thumbnail(hash) = event {
+                let hashes = match event {
+                    crate::application::Event::Thumbnail(hash) => std::slice::from_ref(hash),
+                    crate::application::Event::Originals(originals) => &originals.downloaded[..],
+                    crate::application::Event::Changed(_) => return,
+                };
+                for hash in hashes {
                     let jpeg = session.read(cx).thumbnail(hash);
                     this.thumbnails
                         .update(cx, |thumbnails, cx| thumbnails.forget(&jpeg, cx));
+                }
+                if !hashes.is_empty() {
                     cx.notify();
                 }
             },

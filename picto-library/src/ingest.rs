@@ -512,7 +512,7 @@ fn place_in_folders(
     Ok((placed, added_tags))
 }
 
-fn enqueue_file_work(
+pub(crate) fn enqueue_file_work(
     transaction: &Transaction<'_>,
     file_id: u32,
     content_hash: &str,

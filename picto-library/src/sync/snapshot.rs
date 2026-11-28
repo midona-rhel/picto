@@ -1,6 +1,6 @@
 //! Snapshots: what a snapshot of the synced values holds, which snapshots
-//! are the base snapshots, how a library adopts them, and which snapshots
-//! and change files the cleanup deletes.
+//! are the base snapshots, how a library adopts them, and which snapshots,
+//! change files and originals the cleanup deletes.
 //!
 //! A snapshot holds the synced values of the cloud library up to its
 //! `covers`: for each device, the last change file whose records it holds.
@@ -17,13 +17,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use super::cloud::{snapshot_id, CloudFolder, Manifest};
+use super::values::Synced;
 use super::{merge_remote, SyncKind, SyncRecord};
 use crate::Result;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-/// How long a covered snapshot, an incomplete snapshot and a covered change
-/// file stay in the cloud folder, and how old the newest base snapshot is
-/// before a computer writes a new one.
+/// How long a covered snapshot, an incomplete snapshot, a covered change
+/// file and the originals of a snapshot's `pruned_originals` stay in the
+/// cloud folder, how long an original that no item names stays at least,
+/// and how old the newest base snapshot is before a computer writes a new
+/// one.
 pub(crate) const KEEP_MS: i64 = 7 * DAY_MS;
 /// How long after its last record a deleted entity keeps its fields in the
 /// snapshots, and a reference to it is kept.
@@ -213,6 +216,7 @@ pub(crate) fn write(
         written_at_ms: now_ms,
         covers,
         shards: Vec::new(),
+        shard_count: 0,
         pruned_originals,
     })
 }
@@ -309,6 +313,136 @@ fn identity(connection: &Connection, entity: i64) -> Result<Option<(SyncKind, St
         .query_row([entity], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
         .optional()?
         .and_then(|(kind, key)| Some((SyncKind::parse(&kind)?, key))))
+}
+
+/// Whether an item record of the synced values names the original with the
+/// content hash `hash`, which is the key of its item: whether the synced
+/// values hold any field of that item.
+fn names_original(connection: &Connection, hash: &str) -> Result<bool> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sync_identity identity
+                 CROSS JOIN sync_value value ON value.entity = identity.entity
+                 WHERE identity.kind = 'item' AND identity.key = ?1)",
+        )?
+        .query_row([hash], |row| row.get(0))?)
+}
+
+/// Deletes from `folder` the originals that the snapshots among `valid`
+/// list in `pruned_originals`, once the snapshot was written more than
+/// `KEEP_MS` before `now_ms`, unless an item that the synced values show
+/// uses the hash. The cleanup does this before it deletes snapshots, so that
+/// the list is never deleted with its snapshot before its originals. The
+/// snapshots in `done` are skipped, and each snapshot that this handles is
+/// added to it.
+pub(crate) fn delete_pruned_originals(
+    connection: &Connection,
+    folder: &CloudFolder,
+    valid: &[Manifest],
+    done: &mut HashSet<String>,
+    now_ms: i64,
+) -> Result<()> {
+    let mut synced = Synced::new(connection);
+    for manifest in valid {
+        if now_ms - manifest.written_at_ms <= KEEP_MS || done.contains(&manifest.snapshot_id) {
+            continue;
+        }
+        for hash in &manifest.pruned_originals {
+            if !synced.visible(SyncKind::Item, hash)? {
+                folder.delete_original(hash)?;
+            }
+        }
+        done.insert(manifest.snapshot_id.clone());
+    }
+    Ok(())
+}
+
+/// Notes in `sync_unnamed`, at `now_ms`, each original among `cloud`, the
+/// originals in the cloud folder, that no item record of the synced values
+/// names, and removes the notes of the originals that the cloud folder no
+/// longer has or that an item record names now. A note that is there
+/// already keeps the time it was first made.
+pub(crate) fn note_unnamed(transaction: &Transaction<'_>, cloud: &HashSet<String>, now_ms: i64) -> Result<()> {
+    let noted = transaction
+        .prepare("SELECT hash FROM sync_unnamed")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for hash in noted {
+        if !cloud.contains(&hash) || names_original(transaction, &hash)? {
+            transaction.execute("DELETE FROM sync_unnamed WHERE hash = ?1", [&hash])?;
+        }
+    }
+    let mut note = transaction
+        .prepare_cached("INSERT INTO sync_unnamed(hash, first_seen_ms) VALUES (?1, ?2) ON CONFLICT(hash) DO NOTHING")?;
+    for hash in cloud {
+        if !names_original(transaction, hash)? {
+            note.execute(rusqlite::params![hash, now_ms])?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes from `folder` the originals noted in `sync_unnamed` that a
+/// snapshot among `valid` does not name either, when that snapshot was
+/// written by a device other than `device_id` at least `KEEP_MS` after the
+/// original was first noted. A computer can see an original without the
+/// change file that adds its item, while its cloud app has not copied that
+/// file yet, so its own synced values are not enough. The snapshot checked
+/// is the newest such one. An original that it names is used, and its note
+/// is removed. So is the note of an original that an item record of this
+/// computer's synced values names by now.
+pub(crate) fn delete_unnamed(connection: &Connection, folder: &CloudFolder, valid: &[Manifest], device_id: &str) -> Result<()> {
+    let noted = connection
+        .prepare("SELECT hash, first_seen_ms FROM sync_unnamed")?
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut checked: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (hash, first_seen_ms) in noted {
+        let newest = valid
+            .iter()
+            .enumerate()
+            .filter(|(_, manifest)| manifest.device_id != device_id && manifest.written_at_ms >= first_seen_ms + KEEP_MS)
+            .max_by_key(|(_, manifest)| manifest.written_at_ms);
+        if let Some((index, _)) = newest {
+            checked.entry(index).or_default().push(hash);
+        }
+    }
+    for (index, hashes) in checked {
+        let manifest = &valid[index];
+        let Some(named) = named_items(folder, manifest, &hashes) else { continue };
+        for hash in hashes {
+            if !named.contains(&hash) && !names_original(connection, &hash)? {
+                folder.delete_original(&hash)?;
+            }
+            connection.execute("DELETE FROM sync_unnamed WHERE hash = ?1", [&hash])?;
+        }
+    }
+    Ok(())
+}
+
+/// The keys among `keys` of the items that the snapshot `manifest` holds a
+/// record of. Only the shards that those keys fall into are read. `None`
+/// when one of them cannot be read.
+fn named_items(folder: &CloudFolder, manifest: &Manifest, keys: &[String]) -> Option<HashSet<String>> {
+    let shards = if manifest.shard_count == 0 {
+        manifest.shards.iter().collect::<Vec<_>>()
+    } else {
+        let names = keys
+            .iter()
+            .map(|key| format!("{:02}.jsonl.zst", shard_of(SyncKind::Item, key, manifest.shard_count)))
+            .collect::<HashSet<_>>();
+        manifest.shards.iter().filter(|shard| names.contains(&shard.file)).collect()
+    };
+    let wanted = keys.iter().map(String::as_str).collect::<HashSet<_>>();
+    let mut named = HashSet::new();
+    for shard in shards {
+        for record in folder.read_shard(manifest, shard)? {
+            if record.kind == SyncKind::Item && wanted.contains(record.key.as_str()) {
+                named.insert(record.key);
+            }
+        }
+    }
+    Some(named)
 }
 
 /// Starts to adopt base snapshots in `transaction`: from now on the fields

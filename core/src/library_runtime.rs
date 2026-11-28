@@ -367,6 +367,12 @@ const CLOUD_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 /// for the interval. Library writes never wait for the worker: it uses the
 /// sync file's own connection and writes the library only in small
 /// transactions at background priority.
+///
+/// After that the worker downloads the originals that this computer lacks
+/// for at most `DOWNLOAD_BUDGET` (`cloud_sync::download_originals`), and
+/// sends the event `picto:originals` when it downloaded some or the number
+/// left to download changed. While there are originals to download, the
+/// next round starts at once.
 fn start_sync_worker(
     application: Arc<LibraryApplication>,
     cancel: CancellationToken,
@@ -375,12 +381,14 @@ fn start_sync_worker(
         let mut computer = None;
         let mut last_sync: Option<std::time::Instant> = None;
         let mut failed = false;
+        let mut pause = Duration::from_secs(1);
+        let mut left = (0, 0);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                    let library = Arc::clone(application.library());
-                    if !library.sync_on() {
+                _ = tokio::time::sleep(pause) => {
+                    pause = Duration::from_secs(1);
+                    if !application.library().sync_on() {
                         continue;
                     }
                     if computer.is_none() {
@@ -388,6 +396,7 @@ fn start_sync_worker(
                     }
                     let computer = computer.clone();
                     let due = last_sync.is_none_or(|time| time.elapsed() >= CLOUD_SYNC_INTERVAL);
+                    let library = Arc::clone(application.library());
                     let result = tokio::task::spawn_blocking(move || {
                         library.record_sync_changes()?;
                         let Some(computer) = computer else { return Ok(false) };
@@ -411,11 +420,42 @@ fn start_sync_worker(
                         }
                         Err(error) => tracing::warn!(%error, "Sync worker stopped"),
                     }
+                    let downloader = Arc::clone(&application);
+                    let result = tokio::task::spawn_blocking(move || {
+                        let downloaded = crate::cloud_sync::download_originals(&downloader, DOWNLOAD_BUDGET)?;
+                        let left = downloader.library().original_downloads().map_err(|error| error.to_string())?;
+                        Ok::<_, String>((downloaded, left))
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok((downloaded, now_left))) => {
+                            if !downloaded.is_empty() || now_left != left {
+                                crate::events::emit(
+                                    "picto:originals",
+                                    &serde_json::json!({
+                                        "downloaded": downloaded,
+                                        "left": now_left.0,
+                                        "bytes": now_left.1,
+                                    }),
+                                );
+                                left = now_left;
+                            }
+                            if !downloaded.is_empty() {
+                                pause = Duration::ZERO;
+                            }
+                        }
+                        Ok(Err(error)) => tracing::warn!(%error, "Downloading originals failed"),
+                        Err(error) => tracing::warn!(%error, "Downloading originals stopped"),
+                    }
                 }
             }
         }
     })
 }
+
+/// How long the sync worker downloads originals in one round, so that a sync
+/// that is due does not wait longer than that for the downloads.
+const DOWNLOAD_BUDGET: Duration = Duration::from_secs(2);
 
 fn start_derivative_worker(
     application: Arc<LibraryApplication>,

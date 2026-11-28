@@ -537,6 +537,7 @@ impl GroupReader {
                 path: member.media.path.clone(),
                 mime: member.media.mime.clone(),
                 make_first_frame: member.media.make_first_frame.clone(),
+                absent: member.media.absent.clone(),
             };
             let surface = cx.new(|cx| {
                 let mut options = super::options(cx, false, true);

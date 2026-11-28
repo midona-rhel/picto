@@ -31,3 +31,7 @@ CREATE INDEX IF NOT EXISTS idx_ingest_job_task ON ingest_job(task_id, status) WH
 -- does not read the jobs whose files a task has queued but not yet read,
 -- however many there are.
 CREATE INDEX IF NOT EXISTS idx_ingest_job_claim ON ingest_job(status, prepared, available_at, ingest_job_id);
+-- The files that another computer added through cloud sync and whose
+-- originals are not on this computer yet have no path. The downloads of
+-- originals, and the count of what is left to download, read only these.
+CREATE INDEX IF NOT EXISTS idx_media_file_not_downloaded ON media_file(file_id, size_bytes) WHERE file_path = '';

@@ -47,7 +47,14 @@ impl Session {
     /// the change makes necessary, and then emits the events to the views
     /// that subscribe to [`Event`].
     pub(super) fn receive_events(&mut self, cx: &mut Context<Self>) {
-        let (changed, thumbnails) = application::coalesce(self.events.try_iter());
+        let events = self.events.try_iter().collect::<Vec<_>>();
+        for event in &events {
+            if let Event::Originals(originals) = event {
+                self.originals = originals.clone();
+                cx.emit(event.clone());
+            }
+        }
+        let (changed, thumbnails) = application::coalesce(events);
         for hash in thumbnails {
             cx.emit(Event::Thumbnail(hash));
         }

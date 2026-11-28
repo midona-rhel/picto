@@ -43,8 +43,14 @@ impl Device {
     /// A new library, in the folder `name` of `directory`, that opens the
     /// cloud library `library_id` in `cloud`.
     fn open(directory: &Path, name: &str, cloud: &Path, library_id: &str) -> Self {
+        Self::open_with(directory, name, cloud, library_id, true)
+    }
+
+    /// `open`, which fills the new library in the usual small transactions
+    /// when `fill` is false.
+    fn open_with(directory: &Path, name: &str, cloud: &Path, library_id: &str, fill: bool) -> Self {
         let device = Self::create(directory, name);
-        device.library.open_from_cloud(cloud, library_id, &device.computer).unwrap();
+        device.library.open_from_cloud_with(cloud, library_id, &device.computer, fill).unwrap();
         assert_recorded(&device.library, "after opening from the cloud");
         device
     }
@@ -64,7 +70,7 @@ impl Device {
     /// Runs a sync that stops at `stop`, as a crash there would stop it, and
     /// opens the library again.
     fn crash(self, stop: SyncStop) -> Self {
-        self.library.sync_with_cloud_until(&self.computer, Some(stop)).unwrap();
+        self.library.sync_with_cloud_until(&self.computer, Some(stop), false).unwrap();
         self.reopen()
     }
 
@@ -118,7 +124,9 @@ fn settle(devices: &[Device], context: &str) {
 /// syncs write snapshots, leave out what was deleted long ago, and delete
 /// covered snapshots and change files; a library that does not sync for a
 /// while catches up through the snapshots. At the end all libraries must be
-/// the same.
+/// the same, and so must two new libraries that open the cloud library then:
+/// one filled in large transactions, as opening from the cloud fills a new
+/// library, and one filled in the usual small transactions.
 fn sync_through_a_folder(count: usize, seed: u64) {
     crate::sync::TIME_SHIFT_MS.with(|shift| shift.set(0));
     let directory = tempfile::tempdir().unwrap();
@@ -164,7 +172,12 @@ fn sync_through_a_folder(count: usize, seed: u64) {
             }
         }
     }
-    settle(&devices, &format!("seed {seed} at the end after {log:?}"));
+    let context = format!("seed {seed} at the end after {log:?}");
+    settle(&devices, &context);
+    let filled = Device::open_with(directory.path(), "filled", &cloud, &library_id, true);
+    let usual = Device::open_with(directory.path(), "usual", &cloud, &library_id, false);
+    assert_same(&devices[0].library, &filled.library, &format!("the filled library, {context}"));
+    assert_same(&devices[0].library, &usual.library, &format!("the library filled in the usual way, {context}"));
 }
 
 #[test]
@@ -377,4 +390,80 @@ fn a_restored_older_copy_of_a_library_is_found_by_the_snapshot_that_covers_more_
     let devices = [restored, other];
     settle(&devices, "after the restored backup synced");
     assert_eq!(roots(&devices[0].library).len(), 3, "the restored library has the items added after the backup");
+}
+
+/// An import of item `n` whose original is a small file in `directory`, as
+/// an import leaves it in the blob store. The cloud folder names an original
+/// by the content hash that the library gives it and does not read it, so
+/// the bytes need not have that hash.
+fn with_original(directory: &Path, n: u64) -> crate::model::PreparedImport {
+    let path = directory.join(format!("{}.png", hash(n)));
+    std::fs::write(&path, format!("the picture of item {n}")).unwrap();
+    crate::model::PreparedImport {
+        file_path: path.to_string_lossy().into_owned(),
+        ..prepared(hash(n), Lifecycle::Active, Vec::new(), Vec::new())
+    }
+}
+
+/// The content hashes of the originals in the folder of the cloud library.
+fn cloud_originals(cloud: &Path, library_id: &str) -> Vec<String> {
+    let folder = crate::sync::cloud::CloudFolder::open(cloud, library_id).unwrap();
+    let mut hashes = folder.originals().unwrap().into_iter().collect::<Vec<_>>();
+    hashes.sort();
+    hashes
+}
+
+#[test]
+fn originals_reach_the_cloud_folder_before_their_items_and_leave_it_only_when_no_item_uses_them() {
+    crate::sync::TIME_SHIFT_MS.with(|shift| shift.set(0));
+    let directory = tempfile::tempdir().unwrap();
+    let cloud = directory.path().join("cloud");
+    std::fs::create_dir(&cloud).unwrap();
+    let first = Device::create(directory.path(), "first");
+    for n in 1..=2 {
+        first.library.ingest(&with_original(&directory.path().join("first"), n)).unwrap();
+    }
+    let library_id = first.turn_on(&cloud);
+    assert_eq!(cloud_originals(&cloud, &library_id), [hash(1), hash(2)], "turning sync on uploads the originals");
+
+    // An item added on the second computer has its original in the cloud
+    // folder as soon as the change file that adds it is there.
+    let second = Device::open(directory.path(), "second", &cloud, &library_id);
+    second.library.ingest(&with_original(&directory.path().join("second"), 3)).unwrap();
+    second.library.record_sync_changes().unwrap();
+    let second = second.crash(SyncStop::AfterChangeFileWritten);
+    assert_eq!(cloud_originals(&cloud, &library_id), [hash(1), hash(2), hash(3)]);
+    let devices = [first, second];
+    settle(&devices, "after the second computer added an item");
+    assert_eq!(devices[1].library.original_state(&hash(1)).unwrap(), crate::OriginalState::Downloading);
+    assert_eq!(devices[1].library.original_state(&hash(3)).unwrap(), crate::OriginalState::Here);
+
+    // A computer that is lost right after it uploaded an original leaves the
+    // original without an item. The first computer deletes item 1.
+    let [first, second] = devices;
+    let unnamed = cloud.join("picto").join(&library_id).join("originals").join("00").join("00");
+    std::fs::write(unnamed.join(format!("{}.png", hash(9))), "the picture of item 9").unwrap();
+    let root = root_of(&first.library, &hash(1));
+    first.library.set_lifecycle(&one(root), Lifecycle::Trash).unwrap();
+    first.library.permanently_delete(&one(root), 0, 0, false).unwrap();
+    let devices = [first, second];
+    settle(&devices, "after item 1 was deleted");
+
+    // Forty days later the first computer writes a snapshot that leaves out
+    // item 1 and lists its original as pruned, and notes that no item names
+    // original 9. Both stay for now.
+    move_time(40);
+    devices[0].sync("the first computer writes a snapshot");
+    assert_eq!(cloud_originals(&cloud, &library_id), [hash(1), hash(2), hash(3), hash(9)]);
+
+    // Eight days later the second computer writes a snapshot, because the
+    // newest one is more than seven days old, and deletes the original of
+    // item 1. Its snapshot does not name original 9 either, so the first
+    // computer deletes that one. The originals of items 2 and 3 stay.
+    move_time(8);
+    devices[1].sync("the second computer writes a snapshot");
+    assert_eq!(cloud_originals(&cloud, &library_id), [hash(2), hash(3), hash(9)]);
+    devices[0].sync("the first computer reads the snapshot of the second");
+    assert_eq!(cloud_originals(&cloud, &library_id), [hash(2), hash(3)]);
+    settle(&devices, "after the cleanup");
 }

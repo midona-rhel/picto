@@ -235,6 +235,45 @@ impl MediaSurface {
         }
     }
 
+    /// Shows, in place of the item `key` that `open` has just opened, that
+    /// its original is not on this computer, and loads nothing more for it.
+    /// The pane says that the original is still downloading, and says that
+    /// it is missing instead when `answer`, the application's answer to
+    /// `media.original_state`, is that no computer has uploaded it. An item
+    /// that another computer added through cloud sync has no original here
+    /// until the original is downloaded.
+    pub fn original_absent(
+        &mut self,
+        key: String,
+        answer: futures::channel::oneshot::Receiver<Result<serde_json::Value, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key != key {
+            return;
+        }
+        self.full_wait = None;
+        self.starting = false;
+        self.absent = Some(crate::i18n::en("The original is still downloading.").into());
+        self._absent_answer = Some(cx.spawn(async move |this, cx| {
+            let missing = matches!(
+                answer.await,
+                Ok(Ok(serde_json::Value::String(state))) if state == "missing"
+            );
+            let _ = this.update(cx, |this, cx| {
+                if missing && this.key == key {
+                    this.absent = Some(
+                        crate::i18n::en(
+                            "The original is missing. No computer has uploaded it to the cloud folder.",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
     /// Shows an item's thumbnail. The item's original picture replaces the
     /// thumbnail later, when it has been decoded. Until the new thumbnail
     /// has been decoded, the picture that was on screen before stays there.
@@ -264,6 +303,8 @@ impl MediaSurface {
                 .detach();
             }
             self.error = None;
+            self.absent = None;
+            self._absent_answer = None;
             let load = ImageAssetLoader::load(Resource::Path(thumbnail.into()), cx);
             let load = cx.background_executor().spawn(load);
             let expected = key.clone();
