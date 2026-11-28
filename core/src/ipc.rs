@@ -606,6 +606,30 @@ pub async fn dispatch_library_async(
             let input: crate::ai_runtime::LibraryManualPredictionRequest = parse(args_json)?;
             read(crate::ai_runtime::manual_predict_library(application, input).await?)
         }
+        "sync.status" => read(crate::cloud_sync::status(application)?),
+        "sync.folders" => read(crate::cloud_sync::cloud_folders()),
+        "sync.turn_on" => {
+            let input: SyncFolderInput = parse(args_json)?;
+            crate::cloud_sync::turn_on(Arc::clone(application), input.folder.into())?;
+            read(crate::cloud_sync::status(application)?)
+        }
+        // Pausing and turning sync off wait for a sync that runs, so they
+        // run on a blocking thread.
+        "sync.pause" => {
+            let input: SyncPauseInput = parse(args_json)?;
+            let running = Arc::clone(application);
+            tokio::task::spawn_blocking(move || crate::cloud_sync::set_paused(&running, input.paused))
+                .await
+                .map_err(|error| error.to_string())??;
+            read(crate::cloud_sync::status(application)?)
+        }
+        "sync.turn_off" => {
+            let running = Arc::clone(application);
+            tokio::task::spawn_blocking(move || crate::cloud_sync::turn_off(&running))
+                .await
+                .map_err(|error| error.to_string())??;
+            read(crate::cloud_sync::status(application)?)
+        }
         "ai.review.unload" => {
             crate::ai_runtime::unload_library_sessions(application).await;
             read(EmptyOutput {})
@@ -1273,6 +1297,18 @@ pub struct PatchViewSettingsInput {
 #[ts(export_to = "../../src/shared/types/generated/application/")]
 pub struct ModelInput {
     slug: String,
+}
+
+/// The folder of the Google Drive or Dropbox app that `sync.turn_on` syncs
+/// the library through.
+#[derive(Deserialize)]
+struct SyncFolderInput {
+    folder: String,
+}
+
+#[derive(Deserialize)]
+struct SyncPauseInput {
+    paused: bool,
 }
 
 #[derive(Serialize, TS)]

@@ -5,29 +5,177 @@
 //! `picto_library::Library::sync_with_cloud`; the worker `library-sync` in
 //! `library_runtime` runs it and the downloads in the background.
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use picto_library::SyncComputer;
+use picto_library::{Library, SyncComputer, SyncStatus};
+use serde::Serialize;
 
 use crate::library_application::LibraryApplication;
 
-/// Turns sync on for the open library with a new cloud library named `name`
-/// in `folder`, the folder of the Google Drive or Dropbox app. Returns the
-/// id of the cloud library.
-pub fn turn_on(application: &LibraryApplication, folder: &Path, name: &str) -> Result<String, String> {
+/// Starts turning sync on for the open library with a new cloud library in
+/// `folder`, the folder of the Google Drive or Dropbox app, named after the
+/// library's folder. It runs on a thread of its own, because uploading the
+/// originals of a large library can take hours; `status` gives its progress
+/// and, when it fails, the reason.
+pub fn turn_on(application: Arc<LibraryApplication>, folder: PathBuf) -> Result<(), String> {
     let computer = this_computer().ok_or("this computer has no machine id")?;
-    application.library().turn_on_sync(folder, name, &computer).map_err(|error| error.to_string())
+    let status = application.library().sync_status().map_err(|error| error.to_string())?;
+    if status.progress.is_some() || (status.on && status.folder.is_some()) {
+        return Err("Sync is already on for this library.".into());
+    }
+    let name = library_name(application.root());
+    std::thread::Builder::new()
+        .name("cloud-sync-turn-on".into())
+        .spawn(move || {
+            if let Err(error) = application.library().turn_on_sync(&folder, &name, &computer) {
+                tracing::warn!(%error, "Turning sync on failed");
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// The name of the library in the folder `root`, as a cloud library is
+/// named: the folder's name without the extension `.library`.
+fn library_name(root: &Path) -> String {
+    let name = root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    name.strip_suffix(".library").unwrap_or(&name).to_owned()
 }
 
 /// Creates a new library in the folder `root` and opens the cloud library
 /// `library_id` in `folder` in it: the library reads the cloud library's
 /// snapshots and change files and gets everything they hold, except the
-/// original files, which the worker `library-sync` downloads afterwards.
-pub fn open_from_cloud(root: &Path, folder: &Path, library_id: &str) -> Result<LibraryApplication, String> {
+/// original files, which the worker `library-sync` downloads after the
+/// library is opened. `started` receives the library as soon as it exists,
+/// so that the caller can show its progress (`Library::sync_status`).
+pub fn open_from_cloud(
+    root: &Path,
+    folder: &Path,
+    library_id: &str,
+    started: impl FnOnce(Arc<Library>),
+) -> Result<(), String> {
     let computer = this_computer().ok_or("this computer has no machine id")?;
     let application = LibraryApplication::create(root)?;
+    started(Arc::clone(application.library()));
     application.library().open_from_cloud(folder, library_id, &computer).map_err(|error| error.to_string())?;
-    Ok(application)
+    Ok(())
+}
+
+/// The state of sync of the open library, with the number and size of the
+/// originals left to download, as the Settings window shows it.
+#[derive(Debug, Serialize)]
+pub struct CloudSyncStatus {
+    #[serde(flatten)]
+    pub sync: SyncStatus,
+    pub originals_left: u64,
+    pub originals_bytes: u64,
+}
+
+pub fn status(application: &LibraryApplication) -> Result<CloudSyncStatus, String> {
+    let sync = application.library().sync_status().map_err(|error| error.to_string())?;
+    let (originals_left, originals_bytes) = if sync.on {
+        application.library().original_downloads().map_err(|error| error.to_string())?
+    } else {
+        (0, 0)
+    };
+    Ok(CloudSyncStatus { sync, originals_left, originals_bytes })
+}
+
+/// A folder of a cloud app that a library can sync through.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CloudFolderChoice {
+    /// `google_drive` or `dropbox`.
+    pub provider: String,
+    pub path: String,
+}
+
+/// The folders of Google Drive and Dropbox on this computer, found where
+/// their apps keep them. `PICTO_GOOGLE_DRIVE_ROOT` and `PICTO_DROPBOX_ROOT`
+/// name the folder of each app in place of those places.
+pub fn cloud_folders() -> Vec<CloudFolderChoice> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    find_cloud_folders(home.as_deref(), |name| std::env::var_os(name))
+}
+
+/// `cloud_folders` with the home folder `home` and the environment `var`.
+fn find_cloud_folders(home: Option<&Path>, var: impl Fn(&str) -> Option<OsString>) -> Vec<CloudFolderChoice> {
+    let mut found = Vec::new();
+    let mut add = |provider: &str, paths: Vec<PathBuf>| {
+        for path in paths {
+            let path = path.to_string_lossy().into_owned();
+            if Path::new(&path).is_dir() && !found.iter().any(|choice: &CloudFolderChoice| choice.path == path) {
+                found.push(CloudFolderChoice { provider: provider.into(), path });
+            }
+        }
+    };
+    let google_drive = match var("PICTO_GOOGLE_DRIVE_ROOT") {
+        Some(root) => vec![PathBuf::from(root)],
+        None => google_drive_folders(home),
+    };
+    add("google_drive", google_drive);
+    let dropbox = match var("PICTO_DROPBOX_ROOT") {
+        Some(root) => vec![PathBuf::from(root)],
+        None => dropbox_folders(home, &var),
+    };
+    add("dropbox", dropbox);
+    found
+}
+
+/// Where Google Drive for desktop keeps its folder: on macOS
+/// `~/Library/CloudStorage/GoogleDrive-<account>/My Drive` for each account;
+/// on Windows the drive that it adds, `G:` unless another letter was taken,
+/// with `My Drive` in it. Google Drive has no app for Linux.
+fn google_drive_folders(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let storage = home.filter(|_| cfg!(target_os = "macos")).map(|home| home.join("Library").join("CloudStorage"));
+    if let Some(Ok(listing)) = storage.map(std::fs::read_dir) {
+        let mut accounts = listing
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("GoogleDrive-"))
+            .map(|entry| entry.path().join("My Drive"))
+            .collect::<Vec<_>>();
+        accounts.sort();
+        paths.extend(accounts);
+    }
+    if cfg!(windows) {
+        paths.extend(('D'..='Z').map(|letter| PathBuf::from(format!("{letter}:\\My Drive"))));
+    }
+    paths
+}
+
+/// Where the Dropbox app keeps its folder: the paths in its `info.json`
+/// (`~/.dropbox/info.json`, or `%APPDATA%` and `%LOCALAPPDATA%\Dropbox\info.json`
+/// on Windows), and otherwise its usual places, `~/Library/CloudStorage/Dropbox`
+/// on macOS and `~/Dropbox` everywhere.
+fn dropbox_folders(home: Option<&Path>, var: &impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let mut info = Vec::new();
+    if cfg!(windows) {
+        for name in ["APPDATA", "LOCALAPPDATA"] {
+            info.extend(var(name).map(|folder| PathBuf::from(folder).join("Dropbox").join("info.json")));
+        }
+    } else if let Some(home) = home {
+        info.push(home.join(".dropbox").join("info.json"));
+    }
+    let mut paths = Vec::new();
+    for file in info {
+        let Some(json) = std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()) else {
+            continue;
+        };
+        for account in ["personal", "business"] {
+            if let Some(path) = json[account]["path"].as_str() {
+                paths.push(PathBuf::from(path));
+            }
+        }
+    }
+    if let Some(home) = home {
+        if cfg!(target_os = "macos") {
+            paths.push(home.join("Library").join("CloudStorage").join("Dropbox"));
+        }
+        paths.push(home.join("Dropbox"));
+    }
+    paths
 }
 
 /// Pauses or resumes sync: while it is paused, the library records its
@@ -199,6 +347,23 @@ mod tests {
             .unwrap();
         crate::library_ingest_runtime::run_batch(application, 64).unwrap();
         content_hash
+    }
+
+    #[test]
+    fn the_variables_name_the_cloud_folders_in_place_of_their_usual_places() {
+        let directory = tempfile::tempdir().unwrap();
+        let drive = directory.path().join("My Drive");
+        std::fs::create_dir(&drive).unwrap();
+        let var = |name: &str| match name {
+            "PICTO_GOOGLE_DRIVE_ROOT" => Some(drive.clone().into_os_string()),
+            // A Dropbox folder that does not exist is not offered.
+            "PICTO_DROPBOX_ROOT" => Some(directory.path().join("Dropbox").into_os_string()),
+            _ => None,
+        };
+        assert_eq!(
+            find_cloud_folders(None, var),
+            [CloudFolderChoice { provider: "google_drive".into(), path: drive.to_string_lossy().into_owned() }]
+        );
     }
 
     #[tokio::test]

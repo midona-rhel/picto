@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::OptionalExtension;
 
 use super::*;
-use crate::sync::cloud::{CloudFolder, CloudOriginal, OriginalState};
+use crate::sync::cloud::{CloudFolder, CloudOriginal, OriginalState, SyncProgress, SyncStep};
 
 /// How many files without an original one call of `originals_to_download`
 /// looks at for each original it returns at most, so that a call takes about
@@ -190,7 +190,7 @@ impl Library {
             }
             Ok(paths)
         })?;
-        upload(folder, paths)
+        upload(folder, paths, |_| {})
     }
 
     /// Copies into `folder` the originals of the files of items in the
@@ -225,16 +225,26 @@ impl Library {
             .filter(|(hash, _)| !cloud.contains(hash))
             .map(|(hash, path)| (hash.as_str(), PathBuf::from(path)))
             .collect::<Vec<_>>();
-        upload(folder, missing)
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        // Uploading every original of a library can take hours, so
+        // `sync_status` shows how many files are done.
+        let total = missing.len() as u64;
+        let progress = |done: u64| self.set_sync_progress(Some(SyncProgress { step: SyncStep::Uploading, done, total }));
+        let uploaded = upload(folder, missing, progress);
+        self.set_sync_progress(None);
+        uploaded
     }
 }
 
 /// Copies each original of `originals`, a content hash with the path of the
 /// file, into `folder`, unless the file is not on the disk or the folder has
 /// it already. Returns how many it copied.
-fn upload(folder: &CloudFolder, originals: Vec<(&str, PathBuf)>) -> Result<usize> {
+fn upload(folder: &CloudFolder, originals: Vec<(&str, PathBuf)>, progress: impl Fn(u64)) -> Result<usize> {
     let mut copied = 0;
-    for (hash, path) in originals {
+    for (index, (hash, path)) in originals.into_iter().enumerate() {
+        progress(index as u64);
         if Path::new(&path).is_file() && folder.upload_original(hash, &path)? {
             copied += 1;
         }

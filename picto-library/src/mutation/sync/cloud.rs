@@ -10,7 +10,7 @@ use std::path::Path;
 use super::*;
 use crate::sync::cloud::{self, CloudFolder, CloudState, Manifest, SyncStop, CHANGE_FILE_RECORDS};
 use crate::sync::snapshot::{self, KEEP_MS};
-use crate::sync::{now_ms, SyncComputer, SyncReport};
+use crate::sync::{now_ms, SyncComputer, SyncProgress, SyncReport, SyncStatus, SyncStep};
 
 impl Library {
     /// Turns sync on with a new cloud library in `folder`, the folder of the
@@ -19,17 +19,20 @@ impl Library {
     /// without a cloud folder), writes `picto/<library id>/library.json` with
     /// the name `name`, copies the originals of the library's items into the
     /// cloud folder, and writes the first snapshot, which covers nothing of
-    /// any device's change files. Returns the library id.
+    /// any device's change files. Returns the library id. While it runs,
+    /// `sync_status` gives its progress; when it fails, `sync_status` gives
+    /// the reason.
     pub fn turn_on_sync(&self, folder: &Path, name: &str, computer: &SyncComputer) -> Result<String> {
         if !folder.is_dir() {
             return Err(LibraryError::InvalidInput(format!("the cloud folder {} does not exist", folder.display())));
         }
+        self.set_sync_progress(Some(SyncProgress { step: SyncStep::Recording, done: 0, total: 0 }));
         let started = !self.sync.on();
-        if started {
-            self.start_sync_recording()?;
-        }
         let library_id = uuid::Uuid::new_v4().to_string();
         let turned_on = (|| {
+            if started {
+                self.start_sync_recording()?;
+            }
             self.connect_sync_folder(folder, &library_id, name, computer)?;
             let mut guard = self.sync.lock(false)?;
             let connection = guard.as_mut().expect("sync is on");
@@ -37,6 +40,7 @@ impl Library {
             let cloud_folder = CloudFolder::open(folder, &library_id)?;
             self.upload_missing_originals(&cloud_folder, None)?;
             self.sync.originals.lock().uploaded = true;
+            self.set_sync_progress(Some(SyncProgress { step: SyncStep::Snapshot, done: 0, total: 0 }));
             let covers = BTreeMap::from([(state.device_id.clone(), 0)]);
             let now = now_ms();
             let manifest = snapshot::write(connection, &cloud_folder, &state.device_id, &computer.name, covers.clone(), now)?;
@@ -49,7 +53,56 @@ impl Library {
         if turned_on.is_err() && started {
             let _ = self.stop_sync_recording();
         }
+        let mut status = self.sync.status.lock();
+        status.progress = None;
+        match &turned_on {
+            Ok(()) => {
+                status.error = None;
+                status.last_sync_ms = Some(now_ms());
+            }
+            Err(error) => status.error = Some(plain_error(error)),
+        }
+        drop(status);
         turned_on.map(|()| library_id)
+    }
+
+    /// The state of sync of the library. It never waits for a sync, for
+    /// turning sync on or for opening from the cloud: while one of them
+    /// holds the sync file, the state is the one read last, with the
+    /// progress of the step that runs.
+    pub fn sync_status(&self) -> Result<SyncStatus> {
+        if let Some(guard) = self.sync.try_lock()? {
+            let connection = guard.as_ref().expect("sync is on");
+            let state = connection.query_row(
+                "SELECT cloud_folder, library_id, paused, synced_at_ms, EXISTS(SELECT 1 FROM sync_outbox) FROM sync_state",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                },
+            );
+            let mut status = self.sync.status.lock();
+            if let Ok((folder, library_id, paused, synced_at_ms, unsent)) = state {
+                status.folder = folder;
+                status.library_id = library_id;
+                status.paused = paused;
+                status.unsent = unsent;
+                status.last_sync_ms = status.last_sync_ms.or(synced_at_ms);
+            }
+        }
+        let mut status = self.sync.status.lock().clone();
+        status.on = self.sync.on();
+        Ok(status)
+    }
+
+    /// Sets the progress of a long step that `sync_status` gives.
+    pub(super) fn set_sync_progress(&self, progress: Option<SyncProgress>) {
+        self.sync.status.lock().progress = progress;
     }
 
     /// Opens the cloud library `library_id` in `folder` in this library,
@@ -87,6 +140,12 @@ impl Library {
         if opened.is_err() {
             let _ = self.stop_sync_recording();
         }
+        let mut status = self.sync.status.lock();
+        status.progress = None;
+        if opened.is_ok() {
+            status.last_sync_ms = Some(now_ms());
+        }
+        drop(status);
         opened
     }
 
@@ -107,6 +166,11 @@ impl Library {
         CloudFolder::create(folder, library_id, name)?;
         cloud::connect(connection, library_id, folder_text, &computer.machine_id)?;
         self.sync.originals.lock().folder = Some(CloudFolder::open(folder, library_id)?);
+        // `sync_status` shows the folder while turning sync on, or opening
+        // from the cloud, still holds the sync file.
+        let mut status = self.sync.status.lock();
+        status.folder = Some(folder_text.to_owned());
+        status.library_id = Some(library_id.to_owned());
         Ok(())
     }
 
@@ -180,7 +244,20 @@ impl Library {
     /// recorder waits for it. Library writes do not wait: the library is
     /// written only in the small transactions of `catch_up`.
     pub fn sync_with_cloud(&self, computer: &SyncComputer) -> Result<Option<SyncReport>> {
-        self.sync_with_cloud_until(computer, None, false)
+        let synced = self.sync_with_cloud_until(computer, None, false);
+        // `sync_status` gives the time of the last sync that succeeded, and
+        // the reason why the last sync failed.
+        let mut status = self.sync.status.lock();
+        match &synced {
+            Ok(Some(_)) => {
+                status.error = None;
+                status.last_sync_ms = Some(now_ms());
+            }
+            Ok(None) => {}
+            Err(error) => status.error = Some(plain_error(error)),
+        }
+        drop(status);
+        synced
     }
 
     /// `sync_with_cloud`, which returns at `stop` without committing or
@@ -334,12 +411,20 @@ impl Library {
         if !fill {
             snapshot::begin_adoption(&transaction)?;
         }
+        // A library that is opened from the cloud shows how many of the
+        // snapshots' shards it has read.
+        let total = base.iter().map(|manifest| manifest.shards.len() as u64).sum();
+        let mut done = 0;
         for manifest in base {
             for shard in &manifest.shards {
+                if fill {
+                    self.set_sync_progress(Some(SyncProgress { step: SyncStep::Reading, done, total }));
+                }
                 let records = folder.read_shard(manifest, shard).ok_or_else(|| {
                     LibraryError::InvalidState(format!("the snapshot {} cannot be read", manifest.snapshot_id))
                 })?;
                 merge(&transaction, &records)?;
+                done += 1;
             }
         }
         let mut files = 0;
@@ -475,5 +560,21 @@ impl Library {
         let guard = self.sync.lock(false)?;
         let connection = guard.as_ref().expect("sync is on");
         Ok(connection.query_row("SELECT device_id FROM sync_state", [], |row| row.get(0))?)
+    }
+}
+
+/// The reason why a sync, or turning sync on, failed, in words that the
+/// Settings window shows to the user.
+fn plain_error(error: &LibraryError) -> String {
+    match error {
+        LibraryError::NotFound(_) => {
+            "The cloud folder cannot be reached. Check that Google Drive or Dropbox is running and that the folder still exists."
+                .into()
+        }
+        LibraryError::Incompatible(_) => {
+            "A newer version of Picto wrote this cloud library. Update Picto on this computer to keep syncing it.".into()
+        }
+        LibraryError::Io(io) => format!("Picto could not read or write the cloud folder: {io}."),
+        other => format!("The sync failed: {other}."),
     }
 }

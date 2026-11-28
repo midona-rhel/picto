@@ -264,6 +264,55 @@ pub fn create(path: PathBuf, cx: &mut App) {
     begin(root, Kind::Real, cx);
 }
 
+/// Creates a new library at `path`, as `create` does, fills it with the
+/// cloud library `library_id` in the cloud folder `folder`, and then opens
+/// it. The filling runs on a thread of its own and can take minutes for a
+/// large library; `started` receives the new library as soon as it exists,
+/// so that the Library Manager can show its progress
+/// (`Library::sync_status`), and `ended` is called with the result once the
+/// library is filled, before it is opened.
+pub fn create_from_cloud(
+    path: PathBuf,
+    folder: PathBuf,
+    library_id: String,
+    started: impl FnOnce(Arc<picto_library::Library>) + Send + 'static,
+    ended: impl FnOnce(Result<(), String>, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let probes = host(cx).read(cx).probes.clone();
+    if let Err(refusal) = admission::admit_new(&path, &super::facts(), &*probes) {
+        ended(Err(refusal.words().1), cx);
+        return refuse(&refusal, cx);
+    }
+    if let Err(error) = std::fs::create_dir_all(path.join("blobs")) {
+        let message = format!("{}: {error}", path.display());
+        ended(Err(message.clone()), cx);
+        return fail(en("Could not open Picto Library").to_owned(), message, cx);
+    }
+    let root = path.canonical().unwrap_or(path);
+    // The filling gets a thread of its own, so that it does not hold one of
+    // the background executor's threads for minutes.
+    let (sender, filled) = futures::channel::oneshot::channel();
+    {
+        let root = root.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(picto_core::cloud_sync::open_from_cloud(&root, &folder, &library_id, started));
+        });
+    }
+    cx.spawn(async move |cx| {
+        let result = filled.await.unwrap_or_else(|_| Err(crate::application::STOPPED.to_owned()));
+        cx.update(|cx| {
+            let opened = result.is_ok();
+            ended(result, cx);
+            if opened {
+                host(cx).update(cx, |host, _| host.created = Some(root.clone()));
+                begin(root, Kind::Real, cx);
+            }
+        });
+    })
+    .detach();
+}
+
 /// Records that the launch has asked for its library, or has found that
 /// there is none to ask for. From then on, a main window that shows the gate
 /// with no library open may open the Library Manager by itself

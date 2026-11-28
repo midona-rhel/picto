@@ -1,9 +1,10 @@
 //! The sections of the Settings window. `SettingsWindow::panel` returns the
 //! rows of one section. The sections and their rows are in the same order
-//! and have the same wording as in Picto 0.6.19 and earlier, except that
-//! this app has no Cloud section. One row was added after those versions:
-//! the switch for the frosted material of the sidebar and the inspector, in
-//! the "Appearance" card of the General section.
+//! and have the same wording as in Picto 0.6.19 and earlier, except the
+//! Cloud section, which belongs to the cloud sync that replaced the one of
+//! those versions (`cloud.rs`). One row was added after those versions: the
+//! switch for the frosted material of the sidebar and the inspector, in the
+//! "Appearance" card of the General section.
 use super::model;
 use super::model::NOTIFICATION_TONES;
 use super::pieces::{
@@ -21,6 +22,8 @@ use gpui::*;
 mod about;
 mod ai_models;
 pub(super) use ai_models::AiState;
+mod cloud;
+pub(super) use cloud::CloudState;
 mod catalog;
 mod controls;
 
@@ -82,6 +85,7 @@ impl SettingsWindow {
             "autoimport" => self.auto_import(cx),
             "deleting" => self.deleting(cx),
             "subscriptions" => self.subscriptions(cx),
+            "cloud" => self.cloud_sync(cx),
             "aitagging" => self.ai_models(window, cx),
             "about" => self.about(cx),
             _ => Vec::new(),

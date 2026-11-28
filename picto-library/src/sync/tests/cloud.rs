@@ -504,3 +504,26 @@ fn files_of_interrupted_writes_leave_the_cloud_folder_after_seven_days() {
     assert!(left.iter().all(|path| !path.exists()), "the files of interrupted writes are deleted");
     assert!(writing.exists(), "the file of a write going on stays");
 }
+
+#[test]
+fn the_state_of_sync_names_the_folder_and_why_a_sync_failed() {
+    let directory = tempfile::tempdir().unwrap();
+    let cloud = directory.path().join("cloud");
+    std::fs::create_dir(&cloud).unwrap();
+    let first = Device::create(directory.path(), "first");
+    assert!(!first.library.sync_status().unwrap().on);
+    first.turn_on(&cloud);
+    let status = first.library.sync_status().unwrap();
+    assert!(status.on && !status.paused && !status.unsent && status.error.is_none() && status.progress.is_none());
+    assert_eq!(status.folder.as_deref(), cloud.to_str());
+    assert!(status.last_sync_ms.is_some());
+
+    // The cloud app stops and its folder is gone.
+    std::fs::rename(&cloud, directory.path().join("away")).unwrap();
+    assert!(first.library.sync_with_cloud(&first.computer).is_err());
+    let error = first.library.sync_status().unwrap().error.unwrap();
+    assert!(error.starts_with("The cloud folder cannot be reached."), "{error}");
+    std::fs::rename(directory.path().join("away"), &cloud).unwrap();
+    first.sync("the sync after the folder is back");
+    assert!(first.library.sync_status().unwrap().error.is_none());
+}

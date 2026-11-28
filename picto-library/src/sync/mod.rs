@@ -41,7 +41,7 @@ use serde_json::Value;
 use crate::Result;
 
 pub(crate) use apply::{finish_projection, merge_remote, pending_fill, pending_projection, project, synced_for_projection};
-pub use cloud::{CloudOriginal, OriginalState, SyncComputer, SyncReport};
+pub use cloud::{cloud_libraries, CloudLibrary, CloudOriginal, OriginalState, SyncComputer, SyncProgress, SyncReport, SyncStatus, SyncStep};
 #[cfg(test)]
 pub(crate) use record::differences;
 pub(crate) use record::{record, record_full};
@@ -176,6 +176,11 @@ pub(crate) struct SyncStore {
     /// folder. It is kept apart from the sync file's connection, so that the
     /// downloads of originals and the viewer never wait for a sync.
     pub(crate) originals: Mutex<Originals>,
+    /// The state of sync as the last sync, or the last read of the sync
+    /// file, found it, with the error of the last sync and the progress of a
+    /// long step that runs now. `Library::sync_status` returns it while a
+    /// sync holds the sync file.
+    pub(crate) status: Mutex<cloud::SyncStatus>,
 }
 
 /// What this run of the app knows about the originals in the cloud folder.
@@ -235,6 +240,7 @@ impl SyncStore {
             lock: Mutex::new(()),
             verified: Mutex::new(std::collections::HashSet::new()),
             originals: Mutex::new(Originals::default()),
+            status: Mutex::new(cloud::SyncStatus::default()),
         }
     }
 
@@ -251,10 +257,21 @@ impl SyncStore {
         Ok(SyncConnection { connection, _lock: lock })
     }
 
+    /// The connection to the sync file, or `None` when another use holds it
+    /// now or sync is off.
+    pub(crate) fn try_lock(&self) -> Result<Option<SyncConnection<'_>>> {
+        let Some(lock) = self.lock.try_lock() else { return Ok(None) };
+        if !self.on() {
+            return Ok(None);
+        }
+        Ok(Some(SyncConnection { connection: Some(self.open()?), _lock: lock }))
+    }
+
     /// Deletes the sync file.
     pub(crate) fn remove(&self) -> Result<()> {
         let _lock = self.lock.lock();
         *self.originals.lock() = Originals::default();
+        *self.status.lock() = cloud::SyncStatus::default();
         for suffix in ["", "-wal", "-shm"] {
             let mut path = self.path.clone().into_os_string();
             path.push(suffix);

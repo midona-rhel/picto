@@ -36,6 +36,8 @@ keyboard shortcuts is in **Settings → Shortcuts**, where you can also change t
 - [Subscriptions](subscriptions.md) says how to follow artists, tags and accounts on the supported
   sites.
 - [AI Tagging](ai-tagging.md) describes the local models that suggest tags.
+- [Cloud Sync](cloud-sync.md) says how to keep a library the same on several computers through
+  Google Drive or Dropbox.
 
 ## Reference
 

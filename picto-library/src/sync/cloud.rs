@@ -84,6 +84,84 @@ pub struct SyncReport {
     pub new_device: bool,
 }
 
+/// A step of turning sync on or of opening a library from the cloud, which
+/// can take long, with how far it has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncProgress {
+    pub step: SyncStep,
+    /// How many of `total` parts of the step are done. `total` is 0 when the
+    /// step has no parts to count.
+    pub done: u64,
+    pub total: u64,
+}
+
+/// The steps of turning sync on (`Recording`, `Uploading`, `Snapshot`) and
+/// of opening a library from the cloud (`Reading`, `Writing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncStep {
+    /// The library's full state is recorded into the sync file.
+    Recording,
+    /// The originals are copied into the cloud folder; the parts are files.
+    Uploading,
+    /// The first snapshot is written.
+    Snapshot,
+    /// The snapshots and change files are read and merged; the parts are
+    /// files.
+    Reading,
+    /// The library is filled; the parts are entities.
+    Writing,
+}
+
+/// The state of sync of a library, as the Settings window shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    /// Whether sync is on: the library records its changes for sync.
+    pub on: bool,
+    /// The folder of the Google Drive or Dropbox app that the library syncs
+    /// through, when it is connected to one.
+    pub folder: Option<String>,
+    pub library_id: Option<String>,
+    pub paused: bool,
+    /// When the last sync with the cloud folder ended without an error, in
+    /// milliseconds since 1970.
+    pub last_sync_ms: Option<i64>,
+    /// Whether changes of this library wait to be written to the cloud
+    /// folder.
+    pub unsent: bool,
+    /// Why the last sync, or turning sync on, failed, in plain words.
+    pub error: Option<String>,
+    /// How far turning sync on, or opening the library from the cloud, has
+    /// got while it runs.
+    pub progress: Option<SyncProgress>,
+}
+
+/// A library in a cloud folder, as `library.json` names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudLibrary {
+    pub library_id: String,
+    pub name: String,
+}
+
+/// The cloud libraries in `root`, the folder of the Google Drive or Dropbox
+/// app: each folder of `root/picto/` whose `library.json` can be read and
+/// is of a format this version reads, sorted by name.
+pub fn cloud_libraries(root: &Path) -> Vec<CloudLibrary> {
+    let Ok(listing) = std::fs::read_dir(root.join("picto")) else { return Vec::new() };
+    let mut libraries = listing
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().to_str()?.to_owned();
+            let bytes = std::fs::read(entry.path().join("library.json")).ok()?;
+            let file = serde_json::from_slice::<LibraryFile>(&bytes).ok()?;
+            (is_id(&id) && file.library_id == id && file.format <= FORMAT)
+                .then_some(CloudLibrary { library_id: id, name: file.name })
+        })
+        .collect::<Vec<_>>();
+    libraries.sort_by(|a, b| a.name.cmp(&b.name).then(a.library_id.cmp(&b.library_id)));
+    libraries
+}
+
 /// The original of a file that this computer does not have and that the
 /// cloud folder has.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -422,13 +422,24 @@ turns sync on without recording anything and syncs, which adopts the base snapsh
 everything into the library. Because nothing else uses that library yet, it is filled in
 transactions of 5,000 entities (`fill` in `picto-library/src/mutation/sync.rs`), the tags, folders,
 smart folders and the other entities first and the items and collections after them, as an import
-writes many items in few transactions; each item goes where its position key sorts among the
-members written before, so a folder's items need not be written together. A sync that adopts base
-snapshots at any other time writes in the small transactions described above. A library that has
-content is never joined with a cloud library. `Library::set_sync_paused` pauses and resumes sync: while it is
+writes many items in few transactions. The items come with every waiting item of their folders
+(`pending_fill`), so that a folder's list is written in one transaction: a root written into a list
+that already has members is placed by a binary search over their position keys, which reads the
+sync file at each step. The fill checkpoints the library's WAL after each transaction, because the
+worker that does that starts only once the library is opened. A sync that adopts base snapshots at
+any other time writes in the small transactions described above. A library that has content is
+never joined with a cloud library. `Library::set_sync_paused` pauses and resumes sync: while it is
 paused the library records its changes and reads and writes no files. `Library::stop_sync_recording`
-turns sync off; the cloud library stays in the folder. `core/src/cloud_sync.rs` has the same four
-functions for the open library of the core.
+turns sync off; the cloud library stays in the folder. `core/src/cloud_sync.rs` has the same
+functions for the open library of the core; its `turn_on` runs on a thread of its own, because
+copying the originals of a large library can take hours.
+
+`Library::sync_status` gives the state that the Settings window shows: whether sync is on, the
+folder, whether it is paused, the time of the last sync that succeeded, whether the outbox holds
+records, the reason of the last failure in plain words, and the progress of turning sync on or of
+opening from the cloud (the step, and how many of its files or entities are done). It never waits
+for the sync file: when a sync, turning sync on or opening from the cloud holds it, it returns the
+state that it read last, which the library keeps in memory with the error and the progress.
 
 In the cloud folder, each copy of the library writes into `devices/<device id>/`: its change files
 `changes/<seq>.jsonl.zst`, numbered from 1 without gaps, and `device.json` with the name of the
@@ -537,6 +548,28 @@ with a download arrow until `picto:originals` reports the original as downloaded
 thumbnail is made. The viewers show the download arrow with "The original is still downloading."
 for such a file, or "The original is missing. No computer has uploaded it to the cloud folder." when
 the cloud folder does not have it.
+
+### Cloud sync in the app
+
+The Cloud section of the Settings window (`app/src/settings/panels/cloud.rs`) belongs to the open
+library. It reads `sync.status` every second while it is shown, which answers with
+`Library::sync_status` and the originals left to download. While sync is off it offers the folders
+of the cloud apps that `sync.folders` finds (`cloud_sync::cloud_folders`: Google Drive for desktop
+in `~/Library/CloudStorage/GoogleDrive-*/My Drive` on macOS and on its drive letter on Windows,
+Dropbox where its `info.json` says and in its usual places; `PICTO_GOOGLE_DRIVE_ROOT` and
+`PICTO_DROPBOX_ROOT` replace the places of each app), or a folder the user picks, and Turn On Sync
+(`sync.turn_on`). While sync is being turned on it shows the progress; the work runs in the core,
+so the window can be closed. While sync is on it shows the folder, the state, the last sync, whether
+changes wait to be sent and the originals left to download, with Pause or Resume (`sync.pause`) and
+Turn Off… (`sync.turn_off`), which asks first and says that the cloud copy stays.
+
+The Library Manager marks with a cloud each listed library whose folder holds `sync.sqlite`, and its
+Open from Cloud… pane (`app/src/libraries/manager/cloud.rs`) lists the cloud libraries in the
+folders of the cloud apps, or in a folder the user picks (`picto_library::cloud_libraries`, which
+reads only each `library.json`). For the chosen one the user gives a name and a location;
+`host::create_from_cloud` admits the new library as New Library does, fills it on a thread of its
+own with `cloud_sync::open_from_cloud`, while the pane shows the progress that the new library's
+`sync_status` gives, and then opens it.
 
 ## Stored files and the pictures made from them
 

@@ -36,7 +36,7 @@ const fn panel(
 }
 
 // i18n: translated where drawn
-pub const PANELS: [PanelDef; 13] = [
+pub const PANELS: [PanelDef; 14] = [
     panel(
         "general",
         "General",
@@ -126,6 +126,14 @@ pub const PANELS: [PanelDef; 13] = [
         false,
     ),
     panel(
+        "cloud",
+        "Cloud",
+        "cloud",
+        "cloud sync google drive dropbox folder originals pause turn on off",
+        "Sync this library with your other computers.",
+        false,
+    ),
+    panel(
         "aitagging",
         "AI Models",
         "box",
@@ -147,7 +155,7 @@ pub const PANELS: [PanelDef; 13] = [
 /// is the setting's label, the English words that the search matches for
 /// the setting, and the id of the section that holds it.
 // i18n: translated where drawn (searched as shown)
-const ALL_SETTINGS: [(&str, &str, &str); 13] = [
+const ALL_SETTINGS: [(&str, &str, &str); 14] = [
     (
         "Appearance",
         "theme color light dark gray blue purple zoom",
@@ -212,6 +220,11 @@ const ALL_SETTINGS: [(&str, &str, &str); 13] = [
         "Subscription Defaults",
         "subscriptions schedule daily weekly monthly posts per run group multi media inbox maximum limit capacity",
         "subscriptions",
+    ),
+    (
+        "Cloud Sync",
+        "cloud sync google drive dropbox folder originals pause turn on off",
+        "cloud",
     ),
 ];
 

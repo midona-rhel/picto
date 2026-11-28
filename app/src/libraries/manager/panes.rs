@@ -108,6 +108,11 @@ impl Manager {
                                     .child(row.dir.clone()),
                             ),
                     )
+                    // A library that syncs through a cloud folder has a
+                    // cloud before its other marks.
+                    .children(row.syncs.then(|| {
+                        ui::icon("menu-cloud", 13., theme.text_tertiary())
+                    }))
                     .children(status),
             );
         }
@@ -296,6 +301,9 @@ impl Manager {
         }
         if row.pinned {
             status = status.child(t("Pinned"));
+        }
+        if row.syncs {
+            status = status.child(en("Syncs through the cloud"));
         }
         if row.missing {
             status = status.child(
@@ -621,6 +629,16 @@ impl Manager {
                 })),
             )
             .child(div().flex_1())
+            .child(
+                ui::action_button::action_button("library-cloud", ui::action_button::Look::Standard)
+                    .padding(FOOTER_BUTTON_PADDING)
+                    .icon("menu-cloud", 14.)
+                    .label(en("Open from Cloud…"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_cloud(cx);
+                        window.focus(&this.cloud_name.focus_handle(cx), cx);
+                    })),
+            )
             .child(
                 ui::action_button::action_button("library-new", ui::action_button::Look::Standard)
                     .padding(FOOTER_BUTTON_PADDING)

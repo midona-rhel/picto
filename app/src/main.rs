@@ -12,6 +12,7 @@ mod application;
 mod assets;
 mod atlas;
 mod backend;
+mod cloud;
 mod cover;
 mod covered;
 mod desktop;

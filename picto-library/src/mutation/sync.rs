@@ -181,16 +181,26 @@ impl Library {
     /// Then everything that still waits is written in the usual way.
     fn fill(&self, connection: &mut Connection) -> Result<()> {
         let mut projected = None;
+        // `sync_status` shows how many of the waiting entities are written.
+        let total = connection.query_row("SELECT COUNT(*) FROM sync_pending", [], |row| row.get::<_, i64>(0))? as u64;
+        let mut done = 0;
         for roots in [false, true] {
             loop {
+                self.set_sync_progress(Some(crate::sync::SyncProgress {
+                    step: crate::sync::SyncStep::Writing,
+                    done: done.min(total),
+                    total,
+                }));
                 self.record_pass(connection, projected)?;
                 let chunk = crate::sync::pending_fill(connection, roots, FILL_CHUNK)?;
                 if chunk.is_empty() {
                     break;
                 }
+                let taken = chunk.len() as u64;
                 if let Some((chunk, written, revision)) = self.project_chunk(connection, chunk, roots)? {
                     crate::sync::finish_projection(connection, &chunk, &written)?;
                     projected = revision;
+                    done += taken;
                 }
                 // The application starts the worker that checkpoints the
                 // library's WAL only after the library is opened, so nothing
