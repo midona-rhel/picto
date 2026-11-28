@@ -3,9 +3,9 @@
 //! right side shows the library chosen in the list: its cover, name and
 //! folder, the Open Library button and the actions menu, whether it is
 //! open, pinned or missing, its appearance and its statistics. When the
-//! user asks for it, the right side shows the form for a new library
-//! instead. The footer holds Merge Libraries…, New Library… and Open
-//! Existing….
+//! user asks for it, the right side shows the form for a new library, or
+//! the Open from Cloud pane (`cloud.rs`), instead. The footer holds Merge
+//! Libraries…, Open from Cloud…, New Library… and Open Existing….
 //!
 //! The list is this app's own (`state.json`). Only the libraries that this
 //! process may open are listed (`libraries::listed`), so a process that may
@@ -25,6 +25,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::path::{Path, PathBuf};
 
+mod cloud;
 mod dialogs;
 mod merge;
 mod panes;
@@ -52,6 +53,9 @@ pub struct Row {
     pub cover: Option<PathBuf>,
     /// The library's colour and icon (`libraryMeta` in the state file).
     pub look: crate::state::LibraryLook,
+    /// Whether the library syncs through a cloud folder: its folder holds
+    /// the sync file.
+    pub syncs: bool,
 }
 
 /// Returns the rows of the list: the pinned libraries first, then the
@@ -87,6 +91,7 @@ pub fn rows(
                 dir,
                 cover: None,
                 look: Default::default(),
+                syncs: false,
                 path,
             }
         })
@@ -107,6 +112,7 @@ pub fn rows(
                 kind,
                 cover: None,
                 look: Default::default(),
+                syncs: false,
             },
         );
     }
@@ -133,6 +139,8 @@ enum Act {
 enum Pane {
     Library,
     Create,
+    /// The Open from Cloud pane (`cloud.rs`).
+    Cloud,
 }
 
 struct ManagerGlobal(WindowHandle<Manager>);
@@ -233,6 +241,10 @@ pub struct Manager {
     /// The temporary folder that holds the cropped covers of the listed
     /// libraries.
     scratch: Option<tempfile::TempDir>,
+    /// The state of the Open from Cloud pane, and its field for the name
+    /// that the library gets on this computer.
+    cloud: cloud::CloudPane,
+    cloud_name: Entity<TextInput>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -243,9 +255,11 @@ impl Manager {
                 .placeholder("My Inspirations")
                 .submits()
         });
+        let cloud_name = cx.new(|cx| TextInput::new(InputKind::Form, cx));
         let host = host::host(cx);
         let subscriptions = vec![
             cx.observe(&name, |_, _, cx| cx.notify()),
+            cx.observe(&cloud_name, |_, _, cx| cx.notify()),
             // Enter in the name field does what the Choose Location… button
             // does.
             cx.subscribe(
@@ -296,6 +310,8 @@ impl Manager {
                 .prefix("picto-gpui-covers.")
                 .tempdir()
                 .ok(),
+            cloud: Default::default(),
+            cloud_name,
             _subscriptions: subscriptions,
         };
         this.read(cx);
@@ -343,6 +359,7 @@ impl Manager {
             if row.missing {
                 continue;
             }
+            row.syncs = Path::new(&row.path).join("sync.sqlite").is_file();
             row.cover = scratch.as_ref().and_then(|scratch| {
                 let mut hasher = std::hash::DefaultHasher::new();
                 std::hash::Hash::hash(&row.path, &mut hasher);
@@ -787,6 +804,7 @@ impl Render for Manager {
         self.busy = host::host(cx).read(cx).busy();
         let detail = match (self.pane, self.selected_row().cloned()) {
             (Pane::Create, _) => self.create_pane(cx),
+            (Pane::Cloud, _) => self.cloud_pane(cx),
             (Pane::Library, Some(row)) => self.library_pane(&row, window, cx),
             (Pane::Library, None) => div()
                 .flex()

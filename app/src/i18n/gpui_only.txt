@@ -169,3 +169,41 @@ Cancel merge
 Downloading originals
 The original is still downloading.
 The original is missing. No computer has uploaded it to the cloud folder.
+Google Drive
+Dropbox
+Recording the library
+Uploading originals
+Writing the first snapshot
+Reading the cloud library
+Writing the library
+Choose the folder of Google Drive or Dropbox
+Opened from the cloud:
+Looking for cloud libraries…
+No cloud libraries were found in Google Drive or Dropbox on this computer.
+Creating the library
+Open from the cloud
+Open a library that another computer syncs through Google Drive or Dropbox. Picto copies it to this computer and downloads its original files in the background.
+Look in Another Folder…
+Name on this computer
+Opening…
+Syncs through the cloud
+Open from Cloud…
+Choose the folder to sync through
+Turn Off Sync
+Turn off sync for this library?\n\nThis computer stops syncing it. The library on this computer stays as it is, and the cloud copy stays in the cloud folder, where other computers keep syncing it.
+Turn Off
+Reading…
+Other folder
+Cloud folder
+Turning on…
+This runs in the background. Picto can be used, and this window closed, while it runs.
+Not syncing
+On
+Last sync
+Changes to send
+Waiting
+Originals to download
+Turn Off…
+Choose Folder…
+Turn On Sync
+Picto keeps this library in a picto folder inside the cloud folder, with its original files. The Google Drive or Dropbox app copies it to your other computers, where the Library Manager can open it.

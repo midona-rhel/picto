@@ -15,8 +15,8 @@ My Library.library/
     └── t/           ← thumbnails
 ```
 
-Picto also creates working folders in the library, for example `blobs/tmp/` and `temp/`. Do not
-change anything inside a library folder by hand.
+Picto also creates working folders in the library, for example `blobs/tmp/` and `temp/`, and the
+file `sync.sqlite` while cloud sync is on. Do not change anything inside a library folder by hand.
 
 ## Open the Library Manager
 
@@ -25,8 +25,9 @@ Open the Library Manager in one of these ways:
 - Choose **Library → Library Manager…** (`Mod+Shift+L`).
 - Click the library switcher at the top of the sidebar and choose **Library Manager…**.
 
-The left column lists the libraries on this device, with the pinned libraries first. Select a
-library to see its appearance and its statistics.
+The left column lists the libraries on this device, with the pinned libraries first. A cloud
+marks a library that syncs through Google Drive or Dropbox. Select a library to see its appearance
+and its statistics.
 
 ## Create a library
 
@@ -56,6 +57,12 @@ Picto does not open a library in these cases:
 - The `.library` folder was opened from the system's file manager, or was given to Picto when
   Picto was started. Picto opens a library only from the Library Manager, from **Open Library…**,
   from **Recent Libraries** and from the library switcher in the sidebar.
+
+## Open a library from the cloud
+
+A library that another computer syncs through Google Drive or Dropbox is opened with **Open from
+Cloud…**: choose the library, type the name it gets on this computer, click **Choose Location…**
+and pick the folder that will contain it. See [Cloud Sync](cloud-sync.md).
 
 ## Switch libraries
 

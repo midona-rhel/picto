@@ -43,6 +43,9 @@ pub struct SettingsWindow {
     /// status of the AI model runtime, and the downloads and optimizations
     /// that are under way.
     pub(super) ai: super::panels::AiState,
+    /// The state of the Cloud section: the state of sync that was read
+    /// last, the folders to sync through, and the question before Turn Off.
+    pub(super) cloud: super::panels::CloudState,
     /// The shortcuts that the user tried to bind to keys that another
     /// shortcut already has. The key is the shortcut's id. The value is the
     /// label of the other shortcut, and the value that `conflict_generation`
@@ -145,6 +148,7 @@ impl SettingsWindow {
             shortcuts_scroll: ScrollHandle::new(),
             statistics: None,
             ai: Default::default(),
+            cloud: Default::default(),
             conflicts: HashMap::new(),
             conflict_generation: 0,
             capturing: None,
@@ -154,9 +158,18 @@ impl SettingsWindow {
         }
     }
 
+    /// The id of the chosen section.
+    pub(super) fn shown(&self) -> &'static str {
+        PANELS[self.selected].id
+    }
+
     fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = index;
         self.search.update(cx, |search, cx| search.clear(cx));
+        // The Cloud section reads the state of sync while it is shown.
+        if self.shown() == "cloud" {
+            self.watch_cloud(cx);
+        }
         // All the sections share one scrolling body, and its scroll offset
         // is kept when the section changes. If the new section is shorter
         // than the offset, it is shown scrolled to its end.
@@ -355,6 +368,7 @@ fn nav_icon(name: &str) -> &'static str {
         "folder-down" => "settings-nav-folder-down",
         "trash" => "settings-nav-trash",
         "download" => "settings-nav-download",
+        "cloud" => "settings-nav-cloud",
         "box" => "settings-nav-box",
         _ => "settings-nav-info-circle",
     }
@@ -377,6 +391,7 @@ fn result_icon(name: &str) -> &'static str {
         "folder-down" => "settings-panel-folder-down",
         "trash" => "trash-2",
         "download" => "settings-panel-download",
+        "cloud" => "settings-panel-cloud",
         "box" => "settings-panel-box",
         _ => "settings-panel-info-circle",
     }
@@ -655,7 +670,8 @@ impl Render for SettingsWindow {
             .key_context("Settings") // i18n: a key context
             .child(sidebar)
             .child(content);
-        root.children(ui::window_chrome::resize_edges(window))
+        root.children(self.turn_off_question(window, cx))
+            .children(ui::window_chrome::resize_edges(window))
             .children(ui::window_chrome::rim(window, cx))
     }
 }

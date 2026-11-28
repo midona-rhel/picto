@@ -53,4 +53,7 @@ pub use projection::{ProjectionSnapshot, ProjectionStore};
 pub use publication::{LibraryChanged, MutationReceipt};
 pub use query_request::{LoadStage, OpenCancellation, OpenStage};
 pub use smart::SmartFolderRecord;
-pub use sync::{CloudOriginal, OriginalState, SyncComputer, SyncKind, SyncRecord, SyncReport, SyncTimestamp};
+pub use sync::{
+    cloud_libraries, CloudLibrary, CloudOriginal, OriginalState, SyncComputer, SyncKind, SyncProgress, SyncRecord, SyncReport,
+    SyncStatus, SyncStep, SyncTimestamp,
+};

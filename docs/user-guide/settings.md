@@ -133,6 +133,14 @@ successful actions, information, warnings and errors.
 
 See [Subscriptions](subscriptions.md).
 
+## Cloud
+
+Cloud sync of the open library. While sync is off, choose the Google Drive or Dropbox folder in
+**Cloud folder** and click **Turn On Sync**. While it is on, the section shows the folder, the state,
+the time of the last sync, whether changes wait to be sent and how many originals are left to
+download, with **Pause**, **Resume** and **Turn Off…**. These buttons take effect at once; they do
+not wait for **Apply**. See [Cloud Sync](cloud-sync.md).
+
 ## AI Models
 
 In this section you download and remove the local tagging models, set the confidence levels and
