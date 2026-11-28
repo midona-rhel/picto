@@ -467,3 +467,40 @@ fn originals_reach_the_cloud_folder_before_their_items_and_leave_it_only_when_no
     assert_eq!(cloud_originals(&cloud, &library_id), [hash(2), hash(3)]);
     settle(&devices, "after the cleanup");
 }
+
+#[test]
+fn files_of_interrupted_writes_leave_the_cloud_folder_after_seven_days() {
+    crate::sync::TIME_SHIFT_MS.with(|shift| shift.set(0));
+    let directory = tempfile::tempdir().unwrap();
+    let cloud = directory.path().join("cloud");
+    std::fs::create_dir(&cloud).unwrap();
+    let first = Device::create(directory.path(), "first");
+    let library_id = first.turn_on(&cloud);
+    let root = cloud.join("picto").join(&library_id);
+    let (snapshots, _) = cloud_files(&cloud, &library_id);
+    let device = first.library.sync_device_id().unwrap();
+    std::fs::create_dir_all(root.join("originals").join("00").join("00")).unwrap();
+    std::fs::create_dir_all(root.join("devices").join(&device).join("changes")).unwrap();
+    // Files that interrupted writes of an original, a change file and a
+    // shard left behind.
+    let left = [
+        root.join("originals").join("00").join("00").join(format!("{}.png.picto-writing-a", hash(1))),
+        root.join("devices").join(&device).join("changes").join("1.jsonl.zst.picto-writing-b"),
+        root.join("snapshots").join(&snapshots[0]).join("01.jsonl.zst.picto-writing-c"),
+    ];
+    for path in &left {
+        std::fs::write(path, "part of a file").unwrap();
+    }
+    first.sync("a sync while the files are new");
+    assert!(left.iter().all(|path| path.exists()), "files newer than seven days stay");
+
+    // Eight days later the sync writes a snapshot and goes through the
+    // folder. A file that a write going on now has just changed stays.
+    move_time(8);
+    let writing = root.join("originals").join("00").join("00").join(format!("{}.png.picto-writing-d", hash(2)));
+    let file = std::fs::File::create(&writing).unwrap();
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(8 * 24 * 60 * 60)).unwrap();
+    first.sync("the sync that writes a snapshot");
+    assert!(left.iter().all(|path| !path.exists()), "the files of interrupted writes are deleted");
+    assert!(writing.exists(), "the file of a write going on stays");
+}

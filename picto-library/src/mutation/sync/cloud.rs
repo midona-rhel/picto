@@ -376,7 +376,9 @@ impl Library {
     /// computer needs is missing. After writing one it notes the originals
     /// in the cloud folder that no item names (`snapshot::note_unnamed`) and
     /// uploads those of this computer that the folder lacks. Then it
-    /// deletes, in this order: the originals that the snapshots list as
+    /// deletes, in this order: the files of interrupted writes that are more
+    /// than `KEEP_MS` old, once in each run of the app and after each
+    /// snapshot it writes; the originals that the snapshots list as
     /// pruned, 7 days after the snapshot (`snapshot::delete_pruned_originals`);
     /// the noted originals that another computer's later snapshot does not
     /// name either (`snapshot::delete_unnamed`); the snapshots that a
@@ -423,7 +425,17 @@ impl Library {
                 snapshot::note_unnamed(&transaction, &cloud, now)?;
                 transaction.commit()?;
                 self.upload_missing_originals(folder, Some(&cloud))?;
+                self.sync.originals.lock().swept = false;
             }
+        }
+        // The files of interrupted writes are deleted once they are more
+        // than `KEEP_MS` old, so that the cloud folder stops growing once
+        // nothing changes. Going through the whole folder reads every
+        // folder of `originals/`, so it happens once in each run of the app
+        // and after each snapshot that this computer writes.
+        if !self.sync.originals.lock().swept {
+            folder.delete_unfinished_writes(now, KEEP_MS)?;
+            self.sync.originals.lock().swept = true;
         }
         // The list is taken out while the files are deleted, so that the
         // downloads do not wait for the deletions.

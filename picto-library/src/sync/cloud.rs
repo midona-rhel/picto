@@ -440,6 +440,43 @@ impl CloudFolder {
         }
         Ok(())
     }
+
+    /// Deletes every file anywhere in the folder of the cloud library that
+    /// is still under the temporary name of a write (`.picto-writing-`) and
+    /// that was last changed more than `older_than_ms` before `now_ms`. Such
+    /// a file is left by a write that was interrupted, of an original, a
+    /// change file, a shard, a manifest or `device.json`; a write that is
+    /// still going on changes its file far more recently. Returns how many
+    /// files it deleted.
+    pub(crate) fn delete_unfinished_writes(&self, now_ms: i64, older_than_ms: i64) -> Result<usize> {
+        let mut deleted = 0;
+        let mut folders = vec![self.path.clone()];
+        while let Some(folder) = folders.pop() {
+            let listing = match std::fs::read_dir(&folder) {
+                Ok(listing) => listing,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in listing.flatten() {
+                let Ok(metadata) = entry.metadata() else { continue };
+                if metadata.is_dir() {
+                    folders.push(entry.path());
+                    continue;
+                }
+                let unfinished = entry.file_name().to_str().is_some_and(|name| name.contains(".picto-writing-"));
+                let modified_ms = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(now_ms, |since| since.as_millis() as i64);
+                if unfinished && now_ms - modified_ms > older_than_ms {
+                    remove_file(&entry.path())?;
+                    deleted += 1;
+                }
+            }
+        }
+        Ok(deleted)
+    }
 }
 
 /// The content hash of the original whose file in `originals/` is named

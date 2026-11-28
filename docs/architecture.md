@@ -491,7 +491,11 @@ are listed in `pruned_originals`. After writing a snapshot, the sync lists `orig
 `sync_unnamed` each original that no item record of its synced values names, with the time it first
 saw it so, and uploads the originals of its items that the folder lacks.
 
-Then the cleanup deletes, in this order: the originals that a snapshot written more than seven days
+Then the cleanup deletes, in this order: the files anywhere in the cloud library's folder that are
+still under the temporary name of an interrupted write (`.picto-writing-`) and were last changed
+more than seven days ago, once in each run of the app and after each snapshot this computer writes,
+because going through the whole folder reads every folder of `originals/`; the originals that a
+snapshot written more than seven days
 ago lists in `pruned_originals`, unless an item that the synced values show uses the hash, once in
 each run of the app for each snapshot and before that snapshot can be deleted; the originals noted
 in `sync_unnamed` that the newest snapshot of another device, written at least seven days after the

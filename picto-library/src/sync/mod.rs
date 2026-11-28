@@ -197,6 +197,9 @@ pub(crate) struct Originals {
     /// Whether a sync in this run of the app has looked for originals of
     /// this computer that the cloud folder lacks, and uploaded them.
     pub(crate) uploaded: bool,
+    /// Whether a sync in this run of the app has deleted the files of
+    /// interrupted writes from the cloud folder.
+    pub(crate) swept: bool,
     /// The snapshots whose `pruned_originals` a sync in this run of the app
     /// has deleted from the cloud folder.
     pub(crate) pruned: std::collections::HashSet<String>,
