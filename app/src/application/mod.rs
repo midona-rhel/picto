@@ -42,6 +42,21 @@ pub enum Event {
     /// The `picto:thumbnail-changed` event. A thumbnail was written again.
     /// The string is the hash of the thumbnail's file.
     Thumbnail(String),
+    /// The `picto:originals` event. Originals that another computer added to
+    /// the library through cloud sync were downloaded, or the number of
+    /// originals left to download changed.
+    Originals(Originals),
+}
+
+/// What the `picto:originals` event reports.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Originals {
+    /// The content hashes of the files whose originals were downloaded.
+    pub downloaded: Vec<String>,
+    /// How many originals are left to download, and how many bytes they
+    /// have.
+    pub left: u64,
+    pub bytes: u64,
 }
 
 impl Event {
@@ -53,6 +68,19 @@ impl Event {
                 .get("fileHash")?
                 .as_str()
                 .map(|hash| Event::Thumbnail(hash.to_owned())),
+            "picto:originals" => {
+                let value = serde_json::from_str::<Value>(payload).ok()?;
+                Some(Event::Originals(Originals {
+                    downloaded: value["downloaded"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|hash| hash.as_str().map(str::to_owned))
+                        .collect(),
+                    left: value["left"].as_u64()?,
+                    // i18n: a field of the event, not shown
+                    bytes: value["bytes"].as_u64()?,
+                }))
+            }
             _ => None,
         }
     }
@@ -66,7 +94,8 @@ pub fn touches(changed: &LibraryChanged, resource: &str) -> bool {
 /// Merges `events` into one invalidation that has the highest revision and
 /// every resource and item that any of the events names. Also returns the
 /// hashes of the thumbnails that changed, each hash once. The session calls
-/// this with the events that arrived since its previous call.
+/// this with the events that arrived since its previous call. The
+/// `Originals` events are left out; the session passes each one on.
 pub fn coalesce(events: impl IntoIterator<Item = Event>) -> (Option<LibraryChanged>, Vec<String>) {
     let mut changed: Option<LibraryChanged> = None;
     let mut thumbnails = Vec::new();
@@ -93,6 +122,7 @@ pub fn coalesce(events: impl IntoIterator<Item = Event>) -> (Option<LibraryChang
                     thumbnails.push(hash);
                 }
             }
+            Event::Originals(_) => {}
         }
     }
     (changed, thumbnails)
@@ -311,7 +341,7 @@ impl Application {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, coalesce, guard, touches};
+    use super::{Event, Originals, coalesce, guard, touches};
 
     use picto_core::dto::LibraryChanged;
 
@@ -335,6 +365,17 @@ mod tests {
         assert_eq!(
             Event::parse("picto:thumbnail-changed", r#"{"fileHash":"ab12"}"#),
             Some(Event::Thumbnail("ab12".into()))
+        );
+        assert_eq!(
+            Event::parse(
+                "picto:originals",
+                r#"{"downloaded":["ab12"],"left":3,"bytes":4096}"#
+            ),
+            Some(Event::Originals(Originals {
+                downloaded: vec!["ab12".into()],
+                left: 3,
+                bytes: 4096
+            }))
         );
         assert_eq!(Event::parse("log", r#"{"message":"x"}"#), None);
         assert_eq!(Event::parse("library/changed", "not json"), None);

@@ -166,3 +166,6 @@ This library is as it was before the merge.
 Cancel the merge
 Keep merging
 Cancel merge
+Downloading originals
+The original is still downloading.
+The original is missing. No computer has uploaded it to the cloud folder.

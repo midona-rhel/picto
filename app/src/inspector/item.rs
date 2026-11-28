@@ -26,7 +26,21 @@ impl Inspector {
         // A thumbnail that cannot be loaded is replaced by the picture of a
         // torn page, fitted inside the same frame.
         let failed = self.thumbnails.read(cx).is_failed(&resource);
-        let picture = if failed {
+        // An item whose original is not on this computer yet shows the same
+        // placeholder as its tile in the grid.
+        let absent = self.thumbnails.read(cx).is_absent(&resource);
+        let picture = if absent {
+            let theme = theme::theme(cx);
+            div()
+                .size_full()
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme.surface_2())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::ui::icon("download", 24., theme.text_tertiary()))
+                .into_any_element()
+        } else if failed {
             use crate::grid::art;
             let surface = theme::theme(cx).surface_2();
             let broken = art::Art::for_color(&mut self.art, surface).broken.clone();

@@ -789,6 +789,15 @@ pub async fn dispatch_library_async(
                     .await?,
             )
         }
+        "media.original_state" => {
+            let input: FileHashInput = parse(args_json)?;
+            read(
+                application
+                    .library()
+                    .original_state(&input.file_hash.0)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
         "media.repair_vp9" => {
             let input: FileHashInput = parse(args_json)?;
             read(crate::video_repair::repair(application, &input.file_hash.0).await?)

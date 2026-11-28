@@ -205,6 +205,53 @@ pub(crate) fn pending_projection(
     Ok((chunk, false))
 }
 
+/// The next `limit` entities that wait to be written, in any of the states
+/// that the library is written for, of the items and collections when
+/// `roots` is true and of the other kinds otherwise, as `pending_projection`
+/// returns them. A new library that is opened from the cloud is filled with
+/// them in large transactions. The items and collections come with every
+/// waiting item and collection that is in one of their folders, so that a
+/// folder's list is written in one transaction. Each root written into a
+/// list that already has members is placed by a binary search over the
+/// position keys of those members (`folder_positions`), which reads the
+/// sync file for each step, so a large folder written over many
+/// transactions would take most of the fill.
+#[allow(clippy::type_complexity)]
+pub(crate) fn pending_fill(connection: &Connection, roots: bool, limit: usize) -> Result<Vec<(i64, SyncKind, String, bool)>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT pending.entity, identity.kind, identity.key, pending.state = ?1
+         FROM sync_pending pending JOIN sync_identity identity ON identity.entity = pending.entity
+         WHERE pending.state IN (?1, ?2, ?3) AND (identity.kind IN ('item', 'collection')) = ?4
+         ORDER BY pending.entity LIMIT ?5",
+    )?;
+    let read = |row: &rusqlite::Row<'_>| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, bool>(3)?))
+    };
+    let mut rows = statement
+        .query_map(rusqlite::params![REVIVE, PROJECT, FIELDS, roots, limit as i64], read)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if roots && !rows.is_empty() {
+        let entities = serde_json::to_string(&rows.iter().map(|row| row.0).collect::<Vec<_>>())?;
+        let mut mates = connection.prepare_cached(
+            "SELECT DISTINCT pending.entity, identity.kind, identity.key, pending.state = ?1
+             FROM (SELECT DISTINCT mine.target FROM json_each(?4) chunk
+                   CROSS JOIN sync_pending_value mine ON mine.entity = chunk.value AND mine.field = 'folder') folder
+             CROSS JOIN sync_pending_value other ON other.field = 'folder' AND other.target = folder.target
+             CROSS JOIN sync_pending pending ON pending.entity = other.entity
+             JOIN sync_identity identity ON identity.entity = pending.entity
+             WHERE pending.state IN (?1, ?2, ?3)",
+        )?;
+        let taken = rows.iter().map(|row| row.0).collect::<HashSet<_>>();
+        for row in mates.query_map(rusqlite::params![REVIVE, PROJECT, FIELDS, entities], read)? {
+            let row = row?;
+            if !taken.contains(&row.0) {
+                rows.push(row);
+            }
+        }
+    }
+    Ok(rows.into_iter().filter_map(|(entity, kind, key, revived)| Some((entity, SyncKind::parse(&kind)?, key, revived))).collect())
+}
+
 /// Marks the entities of `chunk` and `written` as written into the library:
 /// an entity of `chunk` that counted as visible is recorded by the next pass
 /// of the recorder; the others no longer wait, with the values their fields

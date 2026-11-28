@@ -142,6 +142,11 @@ impl Imports {
                 {
                     this.refresh_soon(cx);
                 }
+                // The task bar shows how many originals are left to
+                // download.
+                if let crate::application::Event::Originals(_) = event {
+                    cx.notify();
+                }
             },
         )];
         let mut imports = Self {

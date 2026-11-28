@@ -40,8 +40,8 @@ use serde_json::Value;
 
 use crate::Result;
 
-pub(crate) use apply::{finish_projection, merge_remote, pending_projection, project, synced_for_projection};
-pub use cloud::{SyncComputer, SyncReport};
+pub(crate) use apply::{finish_projection, merge_remote, pending_fill, pending_projection, project, synced_for_projection};
+pub use cloud::{CloudOriginal, OriginalState, SyncComputer, SyncReport};
 #[cfg(test)]
 pub(crate) use record::differences;
 pub(crate) use record::{record, record_full};
@@ -172,6 +172,37 @@ pub(crate) struct SyncStore {
     /// read with the right checksums. A snapshot is written once, so it is
     /// checked once in each run of the app.
     pub(crate) verified: Mutex<std::collections::HashSet<String>>,
+    /// What this run of the app knows about the originals in the cloud
+    /// folder. It is kept apart from the sync file's connection, so that the
+    /// downloads of originals and the viewer never wait for a sync.
+    pub(crate) originals: Mutex<Originals>,
+}
+
+/// What this run of the app knows about the originals in the cloud folder.
+#[derive(Default)]
+pub(crate) struct Originals {
+    /// The cloud folder of the library, as the last sync or the connection
+    /// to a cloud library found it. It is `None` until then, while sync is
+    /// paused, and while the library is not connected to a cloud folder.
+    pub(crate) folder: Option<cloud::CloudFolder>,
+    /// The originals that this computer does not have and that the cloud
+    /// folder did not have when the downloads last looked for them, with
+    /// their sizes in bytes. The downloads look for each of them again on
+    /// their next round through the files.
+    pub(crate) missing: std::collections::HashMap<String, i64>,
+    /// The file id after which the next download looks for files without an
+    /// original. The downloads go through the files in the order of their
+    /// ids and start again at the beginning after the last one.
+    pub(crate) cursor: i64,
+    /// Whether a sync in this run of the app has looked for originals of
+    /// this computer that the cloud folder lacks, and uploaded them.
+    pub(crate) uploaded: bool,
+    /// Whether a sync in this run of the app has deleted the files of
+    /// interrupted writes from the cloud folder.
+    pub(crate) swept: bool,
+    /// The snapshots whose `pruned_originals` a sync in this run of the app
+    /// has deleted from the cloud folder.
+    pub(crate) pruned: std::collections::HashSet<String>,
 }
 
 /// The connection to the sync file for one use; `None` while sync is off.
@@ -203,6 +234,7 @@ impl SyncStore {
             library: library.to_owned(),
             lock: Mutex::new(()),
             verified: Mutex::new(std::collections::HashSet::new()),
+            originals: Mutex::new(Originals::default()),
         }
     }
 
@@ -222,6 +254,7 @@ impl SyncStore {
     /// Deletes the sync file.
     pub(crate) fn remove(&self) -> Result<()> {
         let _lock = self.lock.lock();
+        *self.originals.lock() = Originals::default();
         for suffix in ["", "-wal", "-shm"] {
             let mut path = self.path.clone().into_os_string();
             path.push(suffix);

@@ -415,11 +415,17 @@ the name that the user gives.
 The computers exchange their change records through a folder that the Google Drive or Dropbox
 app copies between them (`picto-library/src/sync/cloud.rs`). `Library::turn_on_sync` makes a new
 cloud library: it records the full state of the library into `sync_value`, stores the cloud
-library's id and the path of that folder in `sync_state`, writes `picto/<library id>/library.json`
-and writes the first snapshot. `Library::open_from_cloud` opens a cloud library in a new, empty
-library on another computer: it turns sync on without recording anything and syncs, which adopts
-the base snapshots and writes everything into the library. A library that has content is never
-joined with a cloud library. `Library::set_sync_paused` pauses and resumes sync: while it is
+library's id and the path of that folder in `sync_state`, writes `picto/<library id>/library.json`,
+copies the originals of the library's items into the folder and writes the first snapshot.
+`Library::open_from_cloud` opens a cloud library in a new, empty library on another computer: it
+turns sync on without recording anything and syncs, which adopts the base snapshots and writes
+everything into the library. Because nothing else uses that library yet, it is filled in
+transactions of 5,000 entities (`fill` in `picto-library/src/mutation/sync.rs`), the tags, folders,
+smart folders and the other entities first and the items and collections after them, as an import
+writes many items in few transactions; each item goes where its position key sorts among the
+members written before, so a folder's items need not be written together. A sync that adopts base
+snapshots at any other time writes in the small transactions described above. A library that has
+content is never joined with a cloud library. `Library::set_sync_paused` pauses and resumes sync: while it is
 paused the library records its changes and reads and writes no files. `Library::stop_sync_recording`
 turns sync off; the cloud library stays in the folder. `core/src/cloud_sync.rs` has the same four
 functions for the open library of the core.
@@ -435,8 +441,9 @@ into them, at most 100 of them with about 200,000 records each, and `manifest.js
 with the device and computer that wrote the snapshot, when, `covers` (for each device the last
 change file whose records it holds), each shard's size and SHA-256 checksum, and
 `pruned_originals`. A snapshot id is the time it was written, with 13 digits, a hyphen and a random
-UUID. Every file is written under a temporary name, flushed and renamed. Only `device.json` is ever
-written over.
+UUID. The originals are `originals/<ab>/<cd>/<hash>.<extension>`, named as in the library's
+`blobs/f/`. Every file is written under a temporary name, flushed and renamed. Only `device.json` is
+ever written over.
 
 A snapshot is valid when its manifest and every shard are there with the right size, and each shard
 has the right checksum; the shards of a snapshot are read once in each run of the app to check
@@ -462,9 +469,13 @@ and stops at the first one that is missing or cannot be read yet, as a file is w
 downloads it. A file that is gone because the cleanup deleted it is covered by the base snapshots,
 which the sync then adopts. Each file is merged in one transaction of the sync file that also moves
 `sync_read` for that device, so a crash merges the file again or not at all, and the merged entities
-are then written into the library as described above. Next, the outbox is written as the next
-change files; after each file is written, one transaction removes its records from the outbox and
-notes its number. A crash between the two leaves a file that the next sync finds after the noted
+are then written into the library as described above. In the first sync of each run of the app, the
+sync then lists `originals/` and uploads the originals of the library's items that the folder lacks:
+those of items that another computer added and could not upload, and those that were deleted from
+the folder while an item still used them. Next, the outbox is written as the next change files.
+Before each file is written, the originals of the items that it adds are uploaded, so another
+computer that reads the file can download them; after each file is written, one transaction removes
+its records from the outbox and notes its number. A crash between the two leaves a file that the next sync finds after the noted
 number, so the database takes a new device id and sends the outbox again under it. The records are
 then in two files with the same value and timestamps that differ only in the device id, which every
 computer merges to the same value.
@@ -476,11 +487,27 @@ entity that was deleted more than 30 days before, other than `deleted` and `rena
 reference, other than `place`, that is more than 30 days old and names such an entity or one the
 synced values do not know. A `tag:<old>` field of a tag that went to another tag is written as the
 field of that tag, with its timestamp, when it is the newer one. The items whose fields are left out
-are listed in `pruned_originals`. Then the cleanup deletes the snapshots that a higher-ranked valid
-snapshot written more than seven days ago covers, one at a time against those that remain, the
-snapshots that have been incomplete for seven days since this computer first saw them so
-(`sync_incomplete`), and the change files that every valid snapshot covers and whose files are more
-than seven days old. The originals in `pruned_originals` are not deleted yet.
+are listed in `pruned_originals`. After writing a snapshot, the sync lists `originals/`, notes in
+`sync_unnamed` each original that no item record of its synced values names, with the time it first
+saw it so, and uploads the originals of its items that the folder lacks.
+
+Then the cleanup deletes, in this order: the files anywhere in the cloud library's folder that are
+still under the temporary name of an interrupted write (`.picto-writing-`) and were last changed
+more than seven days ago, once in each run of the app and after each snapshot this computer writes,
+because going through the whole folder reads every folder of `originals/`; the originals that a
+snapshot written more than seven days
+ago lists in `pruned_originals`, unless an item that the synced values show uses the hash, once in
+each run of the app for each snapshot and before that snapshot can be deleted; the originals noted
+in `sync_unnamed` that the newest snapshot of another device, written at least seven days after the
+note, does not name either, which it finds by reading only the shards that their keys fall into (a
+computer whose cloud app has not copied a change file yet sees an original without its item, so its
+own synced values are not enough, and in a library that only one computer syncs such originals
+stay); the snapshots that a higher-ranked valid snapshot written more than seven days ago covers,
+one at a time against those that remain; the snapshots that have been incomplete for seven days
+since this computer first saw them so (`sync_incomplete`); and the change files that every valid
+snapshot covers and whose files are more than seven days old. On each computer, writing the
+deletion of an item from another computer queues its local original for removal, as Delete
+Permanently does.
 
 The core's sync worker (`library-sync` in `core/src/library_runtime.rs`) runs the recorder every
 second while sync is on. While the library is connected to a cloud folder and sync is not paused,
@@ -488,6 +515,28 @@ it also syncs every five seconds, and in the second after the recorder recorded 
 machine id is a random id kept in the file `machine-id` of the app's data folder
 (`core/src/cloud_sync.rs`). The sync uses the sync file's connection; it writes the library only in
 the small background transactions of the projection, so library writes do not wait for it.
+
+After each sync the worker downloads, for at most two seconds, the originals that this computer
+lacks (`cloud_sync::download_originals`). An item that another computer added has a file row
+without a path. `Library::originals_to_download` goes through those rows in the order of their file
+ids, a few at a time, and returns the ones whose original is in the cloud folder; it keeps in memory
+the folder that the last sync found and the originals that the folder lacked, so the downloads never
+wait for a sync. The worker copies each original into the blob store, which checks its hash, and
+`Library::attach_originals` sets the paths in one small background transaction and queues the
+thumbnail, the dominant colours and the perceptual hash, as an import does. While there are
+originals to download the next round starts at once. After each round the worker sends the event
+`picto:originals` with the hashes it downloaded and the number and bytes of the originals left
+(`Library::original_downloads`, which leaves out the originals the cloud folder lacked). The command
+`media.original_state` says whether a file's original is here, is being downloaded, or is missing
+because the cloud folder does not have it.
+
+The app shows the downloads as a row of the task bar, with the number of originals and the bytes
+left. A tile whose thumbnail is missing asks `media.original_state` before it makes the thumbnail;
+when the original is not here, the tile, and the inspector's preview, show the placeholder colour
+with a download arrow until `picto:originals` reports the original as downloaded, after which the
+thumbnail is made. The viewers show the download arrow with "The original is still downloading."
+for such a file, or "The original is missing. No computer has uploaded it to the cloud folder." when
+the cloud folder does not have it.
 
 ## Stored files and the pictures made from them
 

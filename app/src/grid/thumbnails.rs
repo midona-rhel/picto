@@ -58,6 +58,11 @@ pub enum Thumb {
     /// The thumbnail could not be read or decoded. The tile shows the picture
     /// of a torn page instead.
     Failed,
+    /// The file has no thumbnail because its original is not on this
+    /// computer yet: another computer added the item through cloud sync,
+    /// and the original is still being downloaded, or no computer uploaded
+    /// it. The tile shows a placeholder.
+    Absent,
 }
 
 /// A file whose tile is on screen and whose thumbnail could not be read or
@@ -82,10 +87,15 @@ struct Renders {
     /// the file's content hash.
     running: HashMap<String, Task<()>>,
     /// The content hashes of the files whose thumbnail has already started
-    /// being made. Each file is tried only once. A file whose thumbnail could
-    /// not be made keeps showing the picture of a torn page and is not tried
-    /// again.
+    /// being made. Each file is tried only once until its thumbnail is
+    /// written ([`Thumbnails::forget`]). A file whose thumbnail could not be
+    /// made keeps showing the picture of a torn page and is not tried again.
     tried: HashSet<String>,
+    /// The `.jpg` thumbnail paths of the files whose original is not on this
+    /// computer, which were found when their thumbnails were to be made.
+    /// Their tiles show a placeholder (`Thumb::Absent`) until the original
+    /// is downloaded and its thumbnail written.
+    absent: HashSet<PathBuf>,
 }
 
 struct Entry {
@@ -445,8 +455,9 @@ impl Thumbnails {
     /// file of type `mime`. It is `Loaded` when the `.jpg` is decoded, and
     /// when the `.jpg` failed and the `.png` tried in its place is decoded. It
     /// is `Failed` when the `.jpg` failed and the `.png` failed too, or there
-    /// is no `.png` to try. Otherwise it is `Pending`: a load has not started
-    /// or has not finished.
+    /// is no `.png` to try, and `Absent` instead when the file's original was
+    /// found to be missing from this computer. Otherwise it is `Pending`: a
+    /// load has not started or has not finished.
     ///
     /// A font file always gives `Loaded`. A font has no thumbnail: its tile
     /// draws the picture that stands for all fonts and loads nothing.
@@ -457,9 +468,16 @@ impl Thumbnails {
         let png = fallback(resource).map(|png| self.state(&png));
         match (self.state(resource), png) {
             (Some(true), _) | (Some(false), Some(Some(true))) => Thumb::Loaded,
+            (Some(false), None | Some(Some(false))) if self.is_absent(resource) => Thumb::Absent,
             (Some(false), None | Some(Some(false))) => Thumb::Failed,
             _ => Thumb::Pending,
         }
+    }
+
+    /// Returns whether the thumbnail `resource` is missing because the
+    /// file's original is not on this computer (`Thumb::Absent`).
+    pub fn is_absent(&self, resource: &Resource) -> bool {
+        matches!(resource, Resource::Path(path) if self.renders.absent.contains(path.as_ref()))
     }
 
     /// Makes the thumbnails that could not be read, for the tiles on screen.
@@ -474,6 +492,9 @@ impl Thumbnails {
     /// observe this cache are notified and draw again. If a thumbnail file
     /// already exists on disk, nothing is made: the file is there but could
     /// not be decoded, and the tile keeps showing the picture of a torn page.
+    /// If the file's original is not on this computer, nothing is made
+    /// either, and the tile shows a placeholder (`Thumb::Absent`) until the
+    /// original is downloaded.
     pub fn make_missing(
         &mut self,
         session: &gpui::Entity<crate::session::Session>,
@@ -481,6 +502,10 @@ impl Thumbnails {
         cx: &mut Context<Self>,
     ) {
         for Missing { hash, mime, jpeg } in self.renders.admit(missing) {
+            let state = session.read(cx).dispatch(
+                "media.original_state",
+                serde_json::json!({ "file_hash": hash }),
+            );
             let session = session.clone();
             let key = hash.clone();
             let task = cx.spawn(async move |this, cx| {
@@ -490,9 +515,18 @@ impl Thumbnails {
                         .spawn(async move { present(&jpeg).is_some() })
                         .await
                 };
-                let made = !exists && make(&session, &hash, &mime, &jpeg, cx).await;
+                // A failed answer counts as the original being here, so that
+                // the thumbnail is made as before.
+                let here = !matches!(
+                    state.await,
+                    Ok(Ok(serde_json::Value::String(state))) if state != "here"
+                );
+                let made = !exists && here && make(&session, &hash, &mime, &jpeg, cx).await;
                 let _ = this.update(cx, |this, cx| {
                     this.renders.running.remove(&hash);
+                    if !exists && !here {
+                        this.renders.absent.insert(jpeg.clone());
+                    }
                     if made {
                         this.forget(&jpeg, cx);
                     }
@@ -556,9 +590,15 @@ impl Thumbnails {
     /// Removes a thumbnail from the cache, both its `.jpg` entry and its
     /// `.png` entry, and releases their decoded pictures from the sprite
     /// atlas. It is called when the thumbnail file has been written again or
-    /// written for the first time, so that the next frame that needs the
-    /// thumbnail reads the new file.
+    /// written for the first time, and when the file's original has been
+    /// downloaded, so that the next frame that needs the thumbnail reads the
+    /// new file. The file no longer counts as absent, and a missing thumbnail
+    /// of it is made again.
     pub fn forget(&mut self, jpeg: &Path, cx: &mut App) {
+        self.renders.absent.remove(jpeg);
+        if let Some(hash) = jpeg.file_stem().and_then(|stem| stem.to_str()) {
+            self.renders.tried.remove(hash);
+        }
         for resource in [
             Resource::Path(jpeg.into()),
             Resource::Path(png_for(jpeg).into()),

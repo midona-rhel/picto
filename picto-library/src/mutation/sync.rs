@@ -1,8 +1,10 @@
 //! Cloud sync: turning it on and off, running the recorder, reading the
 //! outbox, and applying change records from other computers. `cloud` syncs
-//! with the cloud folder.
+//! with the cloud folder, and `originals` uploads and downloads the
+//! original files through it.
 
 mod cloud;
+mod originals;
 
 use super::*;
 use crate::sync::SyncRecord;
@@ -14,6 +16,13 @@ use rusqlite::Connection;
 /// about 7 ms. The others are written one at a time, with the entities
 /// whose positions changed in the same folders.
 const DIRECT_CHUNK: usize = 32;
+
+/// How many entities one library transaction writes when a new library that
+/// is opened from the cloud is filled (`fill`). The library is new and is
+/// not shown while it is filled, so no write of the user waits for these
+/// transactions, and they can be large. The tests use a small number, so
+/// that their small libraries are filled in several transactions too.
+const FILL_CHUNK: usize = if cfg!(test) { 3 } else { 5_000 };
 
 impl Library {
     pub fn sync_on(&self) -> bool {
@@ -160,6 +169,50 @@ impl Library {
         connection: &Connection,
     ) -> Result<Option<(Vec<(i64, crate::sync::SyncKind, String, bool)>, BTreeSet<(crate::sync::SyncKind, String)>, Option<(u64, bool)>)>> {
         let (chunk, direct) = crate::sync::pending_projection(connection, DIRECT_CHUNK)?;
+        self.project_chunk(connection, chunk, direct)
+    }
+
+    /// Fills a new, empty library that is opened from the cloud with the
+    /// entities that wait to be written after the base snapshots were
+    /// adopted, in transactions of up to `FILL_CHUNK` entities, as an import
+    /// writes many items in few transactions. The tags, tag groups, folders,
+    /// smart folders, settings and the other entities go first, so that the
+    /// items and collections after them find the tags and folders they name.
+    /// Then everything that still waits is written in the usual way.
+    fn fill(&self, connection: &mut Connection) -> Result<()> {
+        let mut projected = None;
+        for roots in [false, true] {
+            loop {
+                self.record_pass(connection, projected)?;
+                let chunk = crate::sync::pending_fill(connection, roots, FILL_CHUNK)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some((chunk, written, revision)) = self.project_chunk(connection, chunk, roots)? {
+                    crate::sync::finish_projection(connection, &chunk, &written)?;
+                    projected = revision;
+                }
+                // The application starts the worker that checkpoints the
+                // library's WAL only after the library is opened, so nothing
+                // else checkpoints it during the fill. A WAL that holds the
+                // whole library makes every read of it slow.
+                self.database.checkpoint_wal_passive()?;
+            }
+        }
+        self.catch_up(connection)
+    }
+
+    /// Writes the entities of `chunk` from `sync_pending` into the library in
+    /// one transaction, as `project_next` does. With `direct`, the items and
+    /// collections among them are written with `write_directly` where they
+    /// can be.
+    #[allow(clippy::type_complexity)]
+    fn project_chunk(
+        &self,
+        connection: &Connection,
+        chunk: Vec<(i64, crate::sync::SyncKind, String, bool)>,
+        direct: bool,
+    ) -> Result<Option<(Vec<(i64, crate::sync::SyncKind, String, bool)>, BTreeSet<(crate::sync::SyncKind, String)>, Option<(u64, bool)>)>> {
         if chunk.is_empty() {
             return Ok(None);
         }

@@ -270,6 +270,19 @@ pub(crate) fn tile_art(
             area,
             (x, y),
         ));
+    } else if thumb == Thumb::Absent {
+        // An item whose original is not on this computer yet has no
+        // thumbnail. Its tile shows the theme's placeholder colour with a
+        // download arrow in the middle, at a fifth of the height of the
+        // image area and between 12 and 24px.
+        let glyph = (image_height * 0.2).clamp(12., 24.);
+        media = media
+            .overflow_hidden()
+            .bg(theme.surface_2())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(ui::icon("download", glyph, theme.text_tertiary()));
     } else {
         media = media.child(layer().bg(placeholder).opacity(placeholder_alpha));
         // When the tile is larger than its thumbnail, the original takes the

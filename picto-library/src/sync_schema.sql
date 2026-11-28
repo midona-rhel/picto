@@ -40,6 +40,16 @@ CREATE TABLE IF NOT EXISTS sync_incomplete (
     first_seen_ms INTEGER NOT NULL
 ) STRICT;
 
+-- The originals in the cloud folder that no item record of the synced values
+-- named when this computer last wrote a snapshot, with the time it first saw
+-- each one so, in milliseconds since 1970. Such an original is deleted once a
+-- snapshot of another device, written at least seven days after that time,
+-- does not name it either.
+CREATE TABLE IF NOT EXISTS sync_unnamed (
+    hash TEXT PRIMARY KEY,
+    first_seen_ms INTEGER NOT NULL
+) STRICT;
+
 -- For each other device, the sequence number of the last of its change files
 -- that this library has read and merged.
 CREATE TABLE IF NOT EXISTS sync_read (

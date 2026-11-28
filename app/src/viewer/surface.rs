@@ -282,6 +282,13 @@ pub struct MediaSurface {
     /// The reason a Flash movie or a JPEG XL picture could not be shown. It
     /// is drawn in a bar along the pane's bottom edge.
     error: Option<String>,
+    /// Set while the open item's original is not on this computer
+    /// (`original_absent` in `load.rs`): what the pane says in its middle,
+    /// under a download arrow, in place of the item.
+    absent: Option<SharedString>,
+    /// The task that waits for the application's answer to whether the
+    /// open item's original is being downloaded or is missing.
+    _absent_answer: Option<Task<()>>,
     /// The pane's position and size in window coordinates, in the frame
     /// that was built last.
     bounds: Bounds<Pixels>,
@@ -515,7 +522,7 @@ impl MediaSurface {
     /// player, it is false (`starting`). When no document or player exists
     /// and none is about to be made, it is true.
     pub fn settled(&self, cx: &App) -> bool {
-        if self.error.is_some() {
+        if self.error.is_some() || self.absent.is_some() {
             return true;
         }
         match self.mode {
@@ -1735,6 +1742,28 @@ impl MediaSurface {
                 Held::Document(document) => layer.child(document.element()),
                 Held::Player(player) => layer.child(player.clone()),
             });
+        }
+        if let Some(message) = &self.absent {
+            let theme = crate::theme::theme(cx);
+            surface = surface.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .child(crate::ui::icon("download", 32., theme.text_tertiary()))
+                    .child(
+                        div()
+                            .max_w(px(320.))
+                            .text_center()
+                            .text_size(px(13.))
+                            .text_color(theme.text_secondary())
+                            .child(message.clone()),
+                    ),
+            );
         }
         if let Some(error) = &self.error {
             surface = surface.child(

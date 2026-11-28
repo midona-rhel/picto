@@ -319,6 +319,10 @@ pub struct Session {
     application: Arc<Application>,
     events: Receiver<Event>,
     pub subscriptions: SubscriptionActivity,
+    /// What the latest `picto:originals` event reported: how many originals
+    /// of items that other computers added through cloud sync are left to
+    /// download. The task bar shows it.
+    pub originals: crate::application::Originals,
     /// Tracks the read of `subscriptions.list` that `refresh_activity` makes
     /// for the sidebar's Subscriptions row, so that only one runs at a time.
     activity_reading: Coalesced,
@@ -684,6 +688,7 @@ impl Session {
             application,
             events,
             subscriptions: SubscriptionActivity::default(),
+            originals: crate::application::Originals::default(),
             activity_reading: Coalesced::default(),
             activity_poll: None,
             settle: settle::Settle::default(),
@@ -913,6 +918,21 @@ impl Session {
                 "media.render_thumbnail_now",
                 serde_json::json!({ "file_hash": hash }),
             ));
+        })
+    }
+
+    /// Returns a function that asks the application layer with the command
+    /// `media.original_state` whether the original of the file with content
+    /// hash `hash`, which is not on this computer, is being downloaded or is
+    /// missing. The viewer calls it for a file without a path.
+    pub fn original_state_request(&self, hash: &str) -> std::rc::Rc<crate::viewer::OriginalStateRequest> {
+        let application = self.application.clone();
+        let hash = hash.to_owned();
+        std::rc::Rc::new(move || {
+            application.dispatch(
+                "media.original_state",
+                serde_json::json!({ "file_hash": hash }),
+            )
         })
     }
 

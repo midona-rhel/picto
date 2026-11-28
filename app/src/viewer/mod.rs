@@ -240,7 +240,18 @@ pub struct Media {
     /// ([`Session::first_frame_request`]). The surface calls it when it
     /// makes the video's player.
     pub make_first_frame: Option<Rc<dyn Fn()>>,
+    /// Set for a file whose original is not on this computer, because
+    /// another computer added the item through cloud sync: the function
+    /// that asks the application layer whether the original is being
+    /// downloaded or is missing ([`Session::original_state_request`]). The
+    /// surface then shows that in place of the file.
+    pub absent: Option<Rc<OriginalStateRequest>>,
 }
+
+/// A function that sends `media.original_state` for one file and returns
+/// the receiver of the answer.
+pub type OriginalStateRequest =
+    dyn Fn() -> futures::channel::oneshot::Receiver<Result<serde_json::Value, String>>;
 
 impl Media {
     /// Returns the file at index `member` of the item in `details`, or
@@ -265,6 +276,10 @@ impl Media {
                 path: PathBuf::from(&media.file_path),
                 mime: media.facts.mime.clone(),
                 make_first_frame: first_frame_missing.then(|| session.first_frame_request(hash)),
+                absent: media
+                    .file_path
+                    .is_empty()
+                    .then(|| session.original_state_request(hash)),
             }
         })
     }
@@ -272,14 +287,17 @@ impl Media {
     pub fn open(self, surface: &mut MediaSurface, cx: &mut Context<MediaSurface>) {
         surface.set_display_name(self.name);
         surface.open(
-            self.key,
+            self.key.clone(),
             self.thumbnail,
             self.natural,
             self.path,
             &self.mime,
             self.make_first_frame,
             cx,
-        )
+        );
+        if let Some(ask) = self.absent {
+            surface.original_absent(self.key, ask(), cx);
+        }
     }
 }
 
